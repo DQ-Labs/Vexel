@@ -1,0 +1,8 @@
+; Auto-generated from CMakeLists.txt — do not edit by hand.
+#define VexelAppName "@VEXEL_APP_NAME@"
+#define VexelAppVersion "@PROJECT_VERSION@"
+#define VexelAppPublisher "@VEXEL_COMPANY_NAME@"
+#define VexelAppURL "@VEXEL_HOMEPAGE_URL@"
+#define VexelSupportURL "@VEXEL_SUPPORT_CONTACT@"
+#define VexelBundleId "@VEXEL_BUNDLE_ID@"
+#define VexelLicenseName "@VEXEL_LICENSE_NAME@"

@@ -1,0 +1,24 @@
+#pragma once
+
+namespace vexel::identity {
+
+inline constexpr const char* kAppName          = "@VEXEL_APP_NAME@";
+inline constexpr const char* kVersion          = "@PROJECT_VERSION@";
+inline constexpr int         kVersionMajor     = @PROJECT_VERSION_MAJOR@;
+inline constexpr int         kVersionMinor     = @PROJECT_VERSION_MINOR@;
+inline constexpr int         kVersionPatch     = @PROJECT_VERSION_PATCH@;
+inline constexpr const char* kCompanyName      = "@VEXEL_COMPANY_NAME@";
+inline constexpr const char* kHeaderBrand      = "@VEXEL_HEADER_BRAND@";
+inline constexpr const char* kBundleId         = "@VEXEL_BUNDLE_ID@";
+inline constexpr const char* kManufacturerCode = "@VEXEL_MANUFACTURER_CODE@";
+inline constexpr const char* kPluginCode       = "@VEXEL_PLUGIN_CODE@";
+inline constexpr const char* kLicenseName      = "@VEXEL_LICENSE_NAME@";
+inline constexpr const char* kLicenseUrl       = "@VEXEL_LICENSE_URL@";
+inline constexpr const char* kRepoUrl          = "@VEXEL_REPO_URL@";
+inline constexpr const char* kHomepageUrl      = "@VEXEL_HOMEPAGE_URL@";
+inline constexpr const char* kSupportContact   = "@VEXEL_SUPPORT_CONTACT@";
+inline constexpr const char* kBugReportUrl     = "@VEXEL_BUG_REPORT_URL@";
+inline constexpr const char* kJuceVersion      = "@VEXEL_JUCE_VERSION@";
+inline constexpr const char* kJuceUrl          = "@VEXEL_JUCE_URL@";
+
+} // namespace vexel::identity

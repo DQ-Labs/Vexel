@@ -1,0 +1,122 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, Test & Package (Windows x64)
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify CMake version matches release tag
+        id: version
+        shell: pwsh
+        run: |
+          $cmake = Get-Content CMakeLists.txt -Raw
+          if ($cmake -notmatch 'project\(Vexel\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
+            throw "Could not parse project(Vexel VERSION ...) from CMakeLists.txt"
+          }
+          $cmakeVer = $Matches[1]
+          $refName = "${{ github.ref_name }}"
+          if ("${{ github.event_name }}" -eq "push") {
+            $tagVer = $refName -replace '^v', ''
+            if ($tagVer -ne $cmakeVer) {
+              throw "Tag '$refName' does not match CMakeLists.txt VERSION '$cmakeVer'."
+            }
+            $releaseTag = $refName
+          } else {
+            $releaseTag = "v$cmakeVer"
+          }
+          Write-Host "Verified version: $cmakeVer (tag: $releaseTag)"
+          "version=$cmakeVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$releaseTag"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Configure CMake
+        shell: pwsh
+        run: cmake -S . -B build -A x64
+
+      - name: Build Release Artefacts & Tests
+        shell: pwsh
+        run: cmake --build build --config Release --parallel
+
+      - name: Run Automated Test Suite (Core + GUI)
+        shell: pwsh
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Compile Inno Setup Installer
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $found = Get-ChildItem "C:\Program Files (x86)\Inno Setup*","C:\Program Files\Inno Setup*" -Filter "ISCC.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($found) { $iscc = $found.FullName }
+          } else {
+            $iscc = $iscc.Source
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = (Get-ChildItem "C:\Program Files (x86)\Inno Setup*","C:\Program Files\Inno Setup*" -Filter "ISCC.exe" -Recurse | Select-Object -First 1).FullName
+          }
+          & $iscc /DBuildDir="..\build" installer\Vexel.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+      - name: Generate SHA-256 Checksums
+        shell: pwsh
+        run: |
+          Get-ChildItem dist\*.exe | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Path dist\SHA256SUMS.txt -Encoding ascii
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Upload Release Package Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vexel-release-win64
+          path: |
+            dist/*.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  draft-release:
+    name: Publish Draft Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: vexel-release-win64
+          path: dist
+
+      - name: Create Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.build.outputs.tag }}"
+          VER="${{ needs.build.outputs.version }}"
+          gh release create "$TAG" dist/* \
+            --repo "${{ github.repository }}" \
+            --verify-tag \
+            --draft \
+            --title "Vexel $TAG" \
+            --notes "Automated CI build of Vexel $VER (Windows x64 Installer: Standalone + VST3). Verify installation, DAW loading, and clean uninstall on a non-dev machine before publishing."
