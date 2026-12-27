@@ -27,6 +27,9 @@ public:
     void setOscView3D(int oscIndex, bool is3D);
     void setAboutVisible(bool visible);
     void pumpTelemetryOnce();
+    void setHighlightedModSource(ModSource src);
+    ModSource getHighlightedModSource() const noexcept;
+    juce::String getMacroDisplayLabel(int macroIndex) const;
 
 private:
     void timerCallback() override;

@@ -28,6 +28,7 @@ int main(int argc, char* argv[]) {
     testSandbox.createDirectory();
     juce::File tempPresetsDir = testSandbox.getChildFile("Presets");
     juce::File tempSettingsFile = testSandbox.getChildFile("Vexel.settings");
+    juce::File tempMidiMapFile = testSandbox.getChildFile("default.vexelmidimap");
 
     auto cleanupSandbox = [&]() { testSandbox.deleteRecursively(); };
     struct SandboxGuard {
@@ -42,6 +43,7 @@ int main(int argc, char* argv[]) {
     auto processor = std::make_unique<vexel::VexelAudioProcessor>();
     processor->setUserPresetsDirectoryOverride(tempPresetsDir);
     processor->setSettingsFileOverride(tempSettingsFile);
+    processor->setMidiMapFileOverride(tempMidiMapFile);
     processor->prepareToPlay(44100.0, 512);
 
     auto& apvts = processor->getAPVTS();
@@ -149,9 +151,9 @@ int main(int argc, char* argv[]) {
     }
 
     // -------------------------------------------------------------------------
-    // [3/3] Editor Destroy + Re-open Lifecycle Safety
+    // [3/4] Editor Destroy + Re-open Lifecycle Safety
     // -------------------------------------------------------------------------
-    std::cout << "\n[3/3] Testing editor destroy/re-open lifecycle..." << std::endl;
+    std::cout << "\n[3/4] Testing editor destroy/re-open lifecycle..." << std::endl;
     {
         processor->loadPresetByIndex(2);
         auto reopened = std::make_unique<vexel::PluginEditor>(*processor);
@@ -159,8 +161,48 @@ int main(int argc, char* argv[]) {
         reopened->pumpTelemetryOnce();
     }
 
+    // -------------------------------------------------------------------------
+    // [4/4] Phase 1 UI: Dynamic Macro Labels & Modulation Source Highlighting
+    // -------------------------------------------------------------------------
+    std::cout << "\n[4/4] Testing Dynamic Macro Labels and Modulation Source Highlighting..." << std::endl;
+    {
+        processor->loadPresetByIndex(0); // Init Patch: M1->Cutoff, M2->OscA_Warp, M3->ReverbMix, M4->Resonance
+        auto editor = std::make_unique<vexel::PluginEditor>(*processor);
+        editor->setVisible(true);
+        editor->setSize(1120, 720);
+        editor->pumpTelemetryOnce();
+
+        TEST_ASSERT(editor->getMacroDisplayLabel(0) == "CUTOFF", "Macro 1 dynamic label should be CUTOFF");
+        TEST_ASSERT(editor->getMacroDisplayLabel(1) == "A WARP", "Macro 2 dynamic label should be A WARP");
+        TEST_ASSERT(editor->getMacroDisplayLabel(2) == "REVERB", "Macro 3 dynamic label should be REVERB");
+        TEST_ASSERT(editor->getMacroDisplayLabel(3) == "RES",    "Macro 4 dynamic label should be RES");
+
+        // Route Macro 1 to a second destination -> must label "MULTI"
+        processor->getSynthEngine().getModMatrix().setRoute(6, vexel::ModSource::Macro1, vexel::ModDest::OscA_WTPos, 0.4f);
+        processor->markPatchModified();
+        editor->pumpTelemetryOnce();
+        TEST_ASSERT(editor->getMacroDisplayLabel(0) == "MULTI", "Multi-routed Macro 1 should label MULTI");
+
+        // Clear all routes -> must fall back to "M1".."M4"
+        processor->getSynthEngine().getModMatrix().clearRoutes();
+        processor->markPatchModified();
+        editor->pumpTelemetryOnce();
+        TEST_ASSERT(editor->getMacroDisplayLabel(0) == "M1", "Unrouted Macro 1 should fall back to M1");
+
+        // Highlight modulation source (including Aftertouch) & render cleanly
+        processor->loadPresetByIndex(1);
+        editor->setHighlightedModSource(vexel::ModSource::Macro1);
+        TEST_ASSERT(editor->getHighlightedModSource() == vexel::ModSource::Macro1, "Mod source highlight state mismatch");
+        editor->setHighlightedModSource(vexel::ModSource::Aftertouch);
+        TEST_ASSERT(editor->getHighlightedModSource() == vexel::ModSource::Aftertouch, "Aftertouch mod source highlight mismatch");
+        editor->pumpTelemetryOnce();
+        auto hlShot = editor->createComponentSnapshot(editor->getLocalBounds(), true, 1.0f);
+        TEST_ASSERT(!hlShot.isNull(), "Failed to render editor with modulation source highlight active");
+    }
+    std::cout << "  -> PASS: Dynamic Macro Labels and Modulation Source Highlighting verified." << std::endl;
+
     std::cout << "\n==========================================================" << std::endl;
-    std::cout << "       ALL VEXEL GUI TESTS PASSED (3/3) - SUCCESS         " << std::endl;
+    std::cout << "       ALL VEXEL GUI TESTS PASSED (4/4) - SUCCESS         " << std::endl;
     std::cout << "==========================================================" << std::endl;
     return 0;
 }

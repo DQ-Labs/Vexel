@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Vexel VERSION 1.0.0 LANGUAGES C CXX)
+project(Vexel VERSION 1.1.0 LANGUAGES C CXX)
 
 # ==============================================================================
 # Single Source of Truth — App Identity (flows to C++, Installer, and CI)
@@ -74,6 +74,8 @@ add_library(vexel_core STATIC
     src/dsp/SynthEngine.cpp
 
     # Plugin Core (strictly zero GUI includes)
+    src/plugin/MidiMapping.h
+    src/plugin/PatchUndoHistory.h
     src/plugin/PluginParameters.h
     src/plugin/PluginProcessor.h
     src/plugin/PluginProcessor.cpp

@@ -27,6 +27,7 @@ enum class ModSource {
     Macro2,
     Macro3,
     Macro4,
+    Aftertouch,
     Count
 };
 
@@ -74,6 +75,7 @@ struct ModSourceValues {
     float velocity = 0.8f;
     float modWheel = 0.0f;
     float pitchBend = 0.0f;
+    float aftertouch = 0.0f;
     float macros[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
     float getSourceValue(ModSource src) const noexcept {
@@ -91,6 +93,7 @@ struct ModSourceValues {
             case ModSource::Macro2: return macros[1];
             case ModSource::Macro3: return macros[2];
             case ModSource::Macro4: return macros[3];
+            case ModSource::Aftertouch: return aftertouch;
             default: return 0.0f;
         }
     }
@@ -229,6 +232,17 @@ public:
             }
         }
         return maxDepth;
+    }
+
+    bool hasRoute(ModSource src, ModDest dst) const {
+        if (src == ModSource::None || dst == ModDest::None) return false;
+        const juce::ScopedLock sl(writerLock_);
+        for (const auto& r : shadow_.routes) {
+            if (r.active && r.source == src && r.dest == dst) {
+                return true;
+            }
+        }
+        return false;
     }
 
 private:

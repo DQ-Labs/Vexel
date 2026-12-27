@@ -17,6 +17,7 @@ LFOEditorView::LFOEditorView() {
         btn.onClick = [this, onClick]() {
             onClick();
             if (onNodesChanged) onNodesChanged(nodes_);
+            if (onEditGestureEnded) onEditGestureEnded();
             repaint();
         };
         addAndMakeVisible(btn);
@@ -136,6 +137,7 @@ void LFOEditorView::mouseDown(const juce::MouseEvent& e) {
             if (e.mods.isRightButtonDown() && i > 0 && i < nodes_.size() - 1) {
                 nodes_.erase(nodes_.begin() + static_cast<ptrdiff_t>(i));
                 if (onNodesChanged) onNodesChanged(nodes_);
+                if (onEditGestureEnded) onEditGestureEnded();
                 repaint();
                 return;
             }
@@ -160,6 +162,7 @@ void LFOEditorView::mouseDown(const juce::MouseEvent& e) {
             if (e.mods.isRightButtonDown()) {
                 nodes_[i].tension = 0.0f;
                 if (onNodesChanged) onNodesChanged(nodes_);
+                if (onEditGestureEnded) onEditGestureEnded();
                 repaint();
                 return;
             }
@@ -187,6 +190,7 @@ void LFOEditorView::mouseDoubleClick(const juce::MouseEvent& e) {
     nodes_.insert(it, newNode);
 
     if (onNodesChanged) onNodesChanged(nodes_);
+    if (onEditGestureEnded) onEditGestureEnded();
     repaint();
 }
 
@@ -222,6 +226,7 @@ void LFOEditorView::mouseDrag(const juce::MouseEvent& e) {
     nodes_[static_cast<size_t>(draggingNodeIdx_)].y = normY;
 
     if (onNodesChanged) onNodesChanged(nodes_);
+    if (onEditGestureEnded) onEditGestureEnded();
     repaint();
 }
 
@@ -229,6 +234,7 @@ void LFOEditorView::mouseUp(const juce::MouseEvent&) {
     if (draggingNodeIdx_ != -1 || draggingTensionSegIdx_ != -1) {
         draggingNodeIdx_ = -1;
         draggingTensionSegIdx_ = -1;
+        if (onEditGestureEnded) onEditGestureEnded();
         repaint();
     }
 }

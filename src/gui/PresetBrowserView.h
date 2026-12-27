@@ -69,6 +69,7 @@ private:
     // Right Column: Metadata Inspector
     juce::Label inspectorHeaderLabel_{ {}, "PATCH INSPECTOR" };
     juce::Label nameLabel_;
+    juce::TextButton favoriteBtn_{ "FAV" };
     juce::Label catBadgeLabel_;
     juce::Label authorLabel_;
     juce::Label ratingLabel_;

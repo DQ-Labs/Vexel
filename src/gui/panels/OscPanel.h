@@ -170,7 +170,9 @@ public:
 
     void setView3D(bool is3D) { wtView_.setView3D(is3D); }
 
-    void updateTelemetry(float modPos, const ModulationMatrix& matrix, const VisualSnapshot& snap) {
+    void updateTelemetry(float modPos, const ModulationMatrix& matrix, const VisualSnapshot& snap,
+                         const juce::String& learnParamId, const std::vector<MidiCCNamedBinding>& midiBindings,
+                         ModSource highlightedSrc) {
         auto& apvts = processor_.getAPVTS();
         if (auto* pEn = apvts.getRawParameterValue(idEnable_.getParamID())) {
             wtView_.setEnabledState(pEn->load() > 0.5f);
@@ -187,6 +189,11 @@ public:
         warpAmt_.slider.setModulation(matrix.getModulationRange(dstWarp_), snap.liveModOffsets[static_cast<size_t>(dstWarp_)]);
         pan_.slider.setModulation(matrix.getModulationRange(dstPan_), snap.liveModOffsets[static_cast<size_t>(dstPan_)]);
         level_.slider.setModulation(matrix.getModulationRange(dstLevel_), snap.liveModOffsets[static_cast<size_t>(dstLevel_)]);
+
+        LabeledKnob* allKnobs[10] = { &oct_, &semi_, &fine_, &unison_, &detune_, &blend_, &pan_, &pos_, &warpAmt_, &level_ };
+        for (auto* k : allKnobs) {
+            syncSliderMidiAndHighlight(k->slider, learnParamId, midiBindings, matrix, highlightedSrc);
+        }
     }
 
 private:

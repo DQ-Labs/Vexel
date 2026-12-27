@@ -15,6 +15,16 @@ struct ScopedSuppressModified {
     }
 };
 
+struct ScopedSuppressUndo {
+    std::atomic<int>& depth;
+    explicit ScopedSuppressUndo(std::atomic<int>& d) noexcept : depth(d) {
+        depth.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ScopedSuppressUndo() noexcept {
+        depth.fetch_sub(1, std::memory_order_acq_rel);
+    }
+};
+
 std::vector<LFONode> sanitizeLfoNodes(std::vector<LFONode> nodes) {
     if (nodes.size() > LFOEngine::kMaxNodes) {
         nodes.resize(LFOEngine::kMaxNodes);
@@ -38,15 +48,24 @@ std::vector<LFONode> sanitizeLfoNodes(std::vector<LFONode> nodes) {
 VexelAudioProcessor::VexelAudioProcessor()
     : AudioProcessor(BusesProperties().withOutput("Output", juce::AudioChannelSet::stereo(), true)),
       apvts_(*this, nullptr, "Parameters", ParameterHelper::createParameterLayout()) {
+    for (size_t i = 0; i < kMaxMappedParams; ++i) {
+        pendingMidiParamNorm_[i].store(0.0f, std::memory_order_relaxed);
+        pendingMidiParamDirty_[i].store(0, std::memory_order_relaxed);
+    }
     cacheParameterPointers();
+    buildMappedParamTable();
     loadGlobalScaleSetting();
+    loadGlobalMidiSettings();
+    loadFavoritePresets();
+    loadDefaultMidiMap();
     initPresets();
     for (auto* p : getParameters()) {
         if (p != nullptr) {
             p->addListener(this);
         }
     }
-    loadPresetByIndex(0);
+    loadPresetByIndex(0, false);
+    resetUndoHistory();
 }
 
 VexelAudioProcessor::~VexelAudioProcessor() {
@@ -66,7 +85,20 @@ void VexelAudioProcessor::parameterValueChanged(int, float) {
     }
 }
 
-void VexelAudioProcessor::parameterGestureChanged(int, bool) {}
+void VexelAudioProcessor::parameterGestureChanged(int, bool gestureIsStarting) {
+    if (suppressUndoDepth_.load(std::memory_order_acquire) > 0) {
+        return;
+    }
+    if (gestureIsStarting) {
+        activeGestureCount_.fetch_add(1, std::memory_order_acq_rel);
+    } else {
+        int prev = activeGestureCount_.fetch_sub(1, std::memory_order_acq_rel);
+        if (prev <= 1) {
+            activeGestureCount_.store(0, std::memory_order_release);
+            commitUndoSnapshot();
+        }
+    }
+}
 
 void VexelAudioProcessor::markPatchModified() noexcept {
     if (suppressModifiedDepth_.load(std::memory_order_acquire) == 0) {
@@ -242,6 +274,10 @@ void VexelAudioProcessor::cacheParameterPointers() {
 }
 
 void VexelAudioProcessor::syncParametersToEngine() {
+    syncParametersToTargetEngine(synthEngine_);
+}
+
+void VexelAudioProcessor::syncParametersToTargetEngine(SynthEngine& target) const {
     SynthEngine::EngineParams p;
 
     // Osc A (direct atomic loads from cached pointers, fixes P2-2)
@@ -331,11 +367,11 @@ void VexelAudioProcessor::syncParametersToEngine() {
     p.voicing_poly = std::clamp(static_cast<int>(cachedParams_.voicing_poly->load()), 1, kMaxPolyphony);
     p.voicing_pb_range = std::clamp(static_cast<int>(cachedParams_.voicing_pb_range->load()), 1, 24);
 
-    synthEngine_.updateParams(p);
-    synthEngine_.setGlideTime(cachedParams_.glide_time->load());
+    target.updateParams(p);
+    target.setGlideTime(cachedParams_.glide_time->load());
 
     // Update FX (all DSP parameters wired from APVTS)
-    auto& fx = synthEngine_.getEffectsChain();
+    auto& fx = target.getEffectsChain();
     bool distOn = cachedParams_.fx_dist_enable->load() > 0.5f;
     auto distType = static_cast<DistortionType>(std::clamp(static_cast<int>(cachedParams_.fx_dist_type->load()), 0, 3));
     float distDrive = cachedParams_.fx_dist_drive->load();
@@ -364,9 +400,9 @@ void VexelAudioProcessor::syncParametersToEngine() {
     fx.setReverb(revOn, revSize, revDamp, revWidth, revMix);
 
     // LFO rates, modes, and tempo sync
-    auto updateLFO = [this](int idx, std::atomic<float>* ratePtr, std::atomic<float>* modePtr,
-                            std::atomic<float>* syncPtr, std::atomic<float>* divPtr) {
-        auto& lfo = synthEngine_.getLFO(idx);
+    auto updateLFO = [&target](int idx, std::atomic<float>* ratePtr, std::atomic<float>* modePtr,
+                               std::atomic<float>* syncPtr, std::atomic<float>* divPtr) {
+        auto& lfo = target.getLFO(idx);
         int modeIdx = std::clamp(static_cast<int>(modePtr->load()), 0, 2);
         lfo.setMode(static_cast<LFOMode>(modeIdx));
         lfo.setRateHz(ratePtr->load());
@@ -387,8 +423,64 @@ void VexelAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         return;
     }
 
+    // Wait-free Panic request from UI (silences voices + FX tails with 0 allocations)
+    if (panicRequested_.exchange(false, std::memory_order_acq_rel)) {
+        synthEngine_.reset();
+    }
+
     // Process on-screen virtual keyboard messages and merge with host MIDI
     keyboardState_.processNextMidiBuffer(midiMessages, 0, totalSamples, true);
+
+    // Wait-free MIDI CC map sync + MIDI Learn / CC / Program Change capture (0 allocations)
+    midiMapAudioLocal_ = midiMapTripleBuffer_.readRef();
+    synthEngine_.setIgnoreCC1ModWheel(midiMapAudioLocal_.cc1Bound);
+
+    for (const auto meta : midiMessages) {
+        const auto msg = meta.getMessage();
+        if (msg.isProgramChange()) {
+            if (programChangeEnabled_.load(std::memory_order_relaxed)) {
+                pendingProgramChange_.store(msg.getProgramChangeNumber(), std::memory_order_release);
+            }
+        } else if (msg.isController()) {
+            const int cc  = msg.getControllerNumber();
+            const int ch  = msg.getChannel();
+            const int val = msg.getControllerValue();
+
+            // Check MIDI Learn capture first (ignore sustain & channel mode panic CCs)
+            int learnIdx = midiLearnParamIndex_.load(std::memory_order_acquire);
+            if (learnIdx >= 0 && cc != 64 && cc != 120 && cc != 121 && cc != 123) {
+                if (midiLearnParamIndex_.compare_exchange_strong(learnIdx, -1, std::memory_order_acq_rel)) {
+                    midiLearnCapturedParam_.store(learnIdx, std::memory_order_relaxed);
+                    midiLearnCapturedCC_.store(cc, std::memory_order_relaxed);
+                    midiLearnCapturedCh_.store(0, std::memory_order_relaxed);
+                    midiLearnCompleted_.store(true, std::memory_order_release);
+                    continue;
+                }
+            }
+
+            // Apply mapped MIDI CCs directly to cached raw atomics + queue message-thread host sync
+            for (int bIdx = 0; bIdx < midiMapAudioLocal_.count; ++bIdx) {
+                const auto& b = midiMapAudioLocal_.bindings[static_cast<size_t>(bIdx)];
+                if (b.active && b.ccNumber == cc && (b.channel == 0 || b.channel == ch)) {
+                    if (b.paramIndex >= 0 && b.paramIndex < mappedParamCount_) {
+                        const auto& entry = paramTable_[static_cast<size_t>(b.paramIndex)];
+                        const size_t pSlot = static_cast<size_t>(b.paramIndex);
+                        float curNorm = (pendingMidiParamDirty_[pSlot].load(std::memory_order_relaxed) != 0)
+                            ? pendingMidiParamNorm_[pSlot].load(std::memory_order_relaxed)
+                            : entry.param->getValue();
+                        float newNorm = decodeMidiCCValue(curNorm, val, b.mode, b.sensitivity);
+                        float denorm = entry.param->getNormalisableRange().snapToLegalValue(
+                            entry.param->convertFrom0to1(newNorm)
+                        );
+                        entry.rawValue->store(denorm, std::memory_order_relaxed);
+                        pendingMidiParamNorm_[pSlot].store(newNorm, std::memory_order_relaxed);
+                        pendingMidiParamDirty_[pSlot].store(1, std::memory_order_release);
+                        hasPendingMidiParams_.store(true, std::memory_order_release);
+                    }
+                }
+            }
+        }
+    }
 
     syncParametersToEngine();
 
@@ -479,6 +571,13 @@ void VexelAudioProcessor::setUserPresetsDirectoryOverride(const juce::File& dir)
 void VexelAudioProcessor::setSettingsFileOverride(const juce::File& file) {
     settingsFileOverride_ = file;
     loadGlobalScaleSetting();
+    loadGlobalMidiSettings();
+    loadFavoritePresets();
+}
+
+void VexelAudioProcessor::setMidiMapFileOverride(const juce::File& file) {
+    midiMapFileOverride_ = file;
+    loadDefaultMidiMap();
 }
 
 bool VexelAudioProcessor::importWavetableForOsc(int oscIndex, const juce::File& wavFile) {
@@ -942,10 +1041,17 @@ void VexelAudioProcessor::ensureUserPresetsScanned() {
     }
 }
 
+int VexelAudioProcessor::getNumPrograms() {
+    ensureUserPresetsScanned();
+    const juce::ScopedLock sl(presetsLock_);
+    return std::max(1, static_cast<int>(presets_.size()));
+}
+
 int VexelAudioProcessor::getCurrentProgram() {
-    // Host VST3/AU contract requires a valid index in [0, getNumPrograms() - 1]
+    ensureUserPresetsScanned();
+    const juce::ScopedLock sl(presetsLock_);
     int active = currentPresetIndex_.load(std::memory_order_acquire);
-    return std::clamp(active, 0, std::max(0, numFactoryPresets_ - 1));
+    return std::clamp(active, 0, std::max(0, static_cast<int>(presets_.size()) - 1));
 }
 
 bool VexelAudioProcessor::userPresetExists(const juce::String& name) const {
@@ -1048,6 +1154,7 @@ bool VexelAudioProcessor::saveUserPreset(const juce::String& name, const juce::S
         }
         patchModified_.store(false, std::memory_order_release);
         notifyNonParamStateChanged();
+        updateHostDisplay(ChangeDetails().withProgramChanged(true));
         return true;
     }
     return false;
@@ -1213,10 +1320,11 @@ bool VexelAudioProcessor::deleteUserPresetByFile(const juce::File& filePath) {
     }
 
     notifyNonParamStateChanged();
+    updateHostDisplay(ChangeDetails().withProgramChanged(true));
     return true;
 }
 
-void VexelAudioProcessor::loadPresetByIndex(int index) {
+void VexelAudioProcessor::loadPresetByIndex(int index, bool recordUndo) {
     Preset p;
     {
         const juce::ScopedLock sl(presetsLock_);
@@ -1227,6 +1335,7 @@ void VexelAudioProcessor::loadPresetByIndex(int index) {
     }
 
     ScopedSuppressModified suppress(suppressModifiedDepth_);
+    ScopedSuppressUndo suppressUndo(suppressUndoDepth_);
     currentPresetIndex_.store(index, std::memory_order_release);
 
     // Reset all parameters to defaults to eliminate cross-preset leakage (P1-10)
@@ -1303,14 +1412,20 @@ void VexelAudioProcessor::loadPresetByIndex(int index) {
     }
 
     patchModified_.store(false, std::memory_order_release);
+    if (recordUndo) {
+        const juce::ScopedLock sl(undoLock_);
+        undoHistory_.commit(capturePatchSnapshot());
+    }
     notifyNonParamStateChanged();
 }
 
 void VexelAudioProcessor::setCurrentProgram(int index) {
+    ensureUserPresetsScanned();
     loadPresetByIndex(index);
 }
 
 const juce::String VexelAudioProcessor::getProgramName(int index) {
+    ensureUserPresetsScanned();
     const juce::ScopedLock sl(presetsLock_);
     if (index >= 0 && index < static_cast<int>(presets_.size())) {
         return presets_[static_cast<size_t>(index)].name;
@@ -1502,6 +1617,7 @@ void VexelAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
     std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
     if (xmlState != nullptr && xmlState->hasTagName(apvts_.state.getType())) {
         ScopedSuppressModified suppress(suppressModifiedDepth_);
+        ScopedSuppressUndo suppressUndo(suppressUndoDepth_);
         auto state = juce::ValueTree::fromXml(*xmlState);
 
         int loadedVersion = static_cast<int>(state.getProperty("stateVersion", 0));
@@ -1566,6 +1682,707 @@ void VexelAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
             guiScale_.store(restoredScale, std::memory_order_release);
         }
     }
+}
+
+// ==============================================================================
+// Phase 1 Core: Panic, MIDI Learn / CC Map / Program Change, Undo/Redo,
+//               Favorites, and Offline 24-bit Stereo One-Shot WAV Export
+// ==============================================================================
+
+void VexelAudioProcessor::triggerPanic() noexcept {
+    keyboardState_.allNotesOff(0);
+    panicRequested_.store(true, std::memory_order_release);
+}
+
+void VexelAudioProcessor::buildMappedParamTable() {
+    paramTable_.clear();
+    for (auto* p : getParameters()) {
+        if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(p)) {
+            if (static_cast<int>(paramTable_.size()) >= kMaxMappedParams) {
+                break;
+            }
+            if (auto* raw = apvts_.getRawParameterValue(ranged->paramID)) {
+                paramTable_.push_back({ ranged, raw, ranged->paramID });
+            }
+        }
+    }
+    mappedParamCount_ = static_cast<int>(paramTable_.size());
+}
+
+int VexelAudioProcessor::findMappedParamIndex(const juce::String& paramId) const {
+    for (int i = 0; i < mappedParamCount_; ++i) {
+        if (paramTable_[static_cast<size_t>(i)].paramId == paramId) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void VexelAudioProcessor::publishMidiMapToAudioThread() {
+    MidiCCMapTable table{};
+    {
+        const juce::ScopedLock sl(midiMapLock_);
+        int outCount = 0;
+        for (const auto& nb : midiCCBindings_) {
+            if (outCount >= kMaxMidiCCBindings) break;
+            int pIdx = findMappedParamIndex(nb.paramId);
+            if (pIdx < 0 || nb.ccNumber < 0 || nb.ccNumber > 127) continue;
+
+            auto& dst = table.bindings[static_cast<size_t>(outCount++)];
+            dst.ccNumber = nb.ccNumber;
+            dst.channel = std::clamp(nb.channel, 0, 16);
+            dst.paramIndex = pIdx;
+            dst.mode = nb.mode;
+            dst.sensitivity = std::isfinite(nb.sensitivity)
+                ? std::clamp(nb.sensitivity, 0.001f, 0.25f)
+                : kDefaultRelativeSensitivity;
+            dst.active = true;
+            if (dst.ccNumber == 1) {
+                table.cc1Bound = true;
+            }
+        }
+        table.count = outCount;
+    }
+    midiMapTripleBuffer_.write(table);
+}
+
+void VexelAudioProcessor::startMidiLearn(const juce::String& paramId) {
+    int idx = findMappedParamIndex(paramId);
+    if (idx < 0) return;
+    midiLearnCompleted_.store(false, std::memory_order_release);
+    midiLearnParamIndex_.store(idx, std::memory_order_release);
+    notifyNonParamStateChanged();
+}
+
+void VexelAudioProcessor::cancelMidiLearn() noexcept {
+    midiLearnParamIndex_.store(-1, std::memory_order_release);
+    midiLearnCompleted_.store(false, std::memory_order_release);
+    notifyNonParamStateChanged();
+}
+
+juce::String VexelAudioProcessor::getMidiLearnParamId() const {
+    int idx = midiLearnParamIndex_.load(std::memory_order_acquire);
+    if (idx >= 0 && idx < mappedParamCount_) {
+        return paramTable_[static_cast<size_t>(idx)].paramId;
+    }
+    return {};
+}
+
+bool VexelAudioProcessor::isMidiLearning(const juce::String& paramId) const {
+    int idx = midiLearnParamIndex_.load(std::memory_order_acquire);
+    return (idx >= 0 && idx < mappedParamCount_ && paramTable_[static_cast<size_t>(idx)].paramId == paramId);
+}
+
+void VexelAudioProcessor::setMidiCCBinding(int ccNumber, int channel, const juce::String& paramId,
+                                           MidiCCMode mode, float sensitivity, bool persistDefault) {
+    if (ccNumber < 0 || ccNumber > 127 || findMappedParamIndex(paramId) < 0) return;
+    {
+        const juce::ScopedLock sl(midiMapLock_);
+        // Replace any existing binding for the same parameter or same (cc, channel)
+        midiCCBindings_.erase(
+            std::remove_if(midiCCBindings_.begin(), midiCCBindings_.end(), [&](const MidiCCNamedBinding& b) {
+                return b.paramId == paramId || (b.ccNumber == ccNumber && b.channel == channel);
+            }),
+            midiCCBindings_.end()
+        );
+        if (static_cast<int>(midiCCBindings_.size()) < kMaxMidiCCBindings) {
+            midiCCBindings_.push_back({
+                ccNumber,
+                std::clamp(channel, 0, 16),
+                paramId,
+                mode,
+                std::isfinite(sensitivity) ? std::clamp(sensitivity, 0.001f, 0.25f) : kDefaultRelativeSensitivity
+            });
+        }
+        activeMidiProfile_ = MidiMapProfile::Custom;
+        activeMidiProfileName_ = "Custom";
+    }
+    publishMidiMapToAudioThread();
+    if (persistDefault) {
+        saveDefaultMidiMap();
+    }
+    notifyNonParamStateChanged();
+}
+
+void VexelAudioProcessor::clearMidiCCBindingForParam(const juce::String& paramId, bool persistDefault) {
+    {
+        const juce::ScopedLock sl(midiMapLock_);
+        auto oldSize = midiCCBindings_.size();
+        midiCCBindings_.erase(
+            std::remove_if(midiCCBindings_.begin(), midiCCBindings_.end(), [&](const MidiCCNamedBinding& b) {
+                return b.paramId == paramId;
+            }),
+            midiCCBindings_.end()
+        );
+        if (midiCCBindings_.size() == oldSize) return;
+        activeMidiProfile_ = MidiMapProfile::Custom;
+        activeMidiProfileName_ = "Custom";
+    }
+    publishMidiMapToAudioThread();
+    if (persistDefault) {
+        saveDefaultMidiMap();
+    }
+    notifyNonParamStateChanged();
+}
+
+void VexelAudioProcessor::setMidiCCModeForParam(const juce::String& paramId, MidiCCMode mode, bool persistDefault) {
+    bool changed = false;
+    {
+        const juce::ScopedLock sl(midiMapLock_);
+        for (auto& b : midiCCBindings_) {
+            if (b.paramId == paramId) {
+                b.mode = mode;
+                changed = true;
+            }
+        }
+        if (changed) {
+            activeMidiProfile_ = MidiMapProfile::Custom;
+            activeMidiProfileName_ = "Custom";
+        }
+    }
+    if (changed) {
+        publishMidiMapToAudioThread();
+        if (persistDefault) {
+            saveDefaultMidiMap();
+        }
+        notifyNonParamStateChanged();
+    }
+}
+
+void VexelAudioProcessor::clearAllMidiCCBindings(bool persistDefault) {
+    {
+        const juce::ScopedLock sl(midiMapLock_);
+        midiCCBindings_.clear();
+        activeMidiProfile_ = MidiMapProfile::Custom;
+        activeMidiProfileName_ = "Empty";
+    }
+    publishMidiMapToAudioThread();
+    if (persistDefault) {
+        saveDefaultMidiMap();
+    }
+    notifyNonParamStateChanged();
+}
+
+void VexelAudioProcessor::loadMidiMapProfile(MidiMapProfile profile, bool persistDefault) {
+    {
+        const juce::ScopedLock sl(midiMapLock_);
+        midiCCBindings_ = buildMidiMapProfile(profile);
+        activeMidiProfile_ = profile;
+        activeMidiProfileName_ = midiMapProfileName(profile);
+    }
+    publishMidiMapToAudioThread();
+    if (persistDefault) {
+        saveDefaultMidiMap();
+    }
+    notifyNonParamStateChanged();
+}
+
+MidiMapProfile VexelAudioProcessor::getActiveMidiMapProfile() const {
+    const juce::ScopedLock sl(midiMapLock_);
+    return activeMidiProfile_;
+}
+
+juce::String VexelAudioProcessor::getActiveMidiMapProfileName() const {
+    const juce::ScopedLock sl(midiMapLock_);
+    return activeMidiProfileName_;
+}
+
+std::vector<MidiCCNamedBinding> VexelAudioProcessor::getMidiCCBindings() const {
+    const juce::ScopedLock sl(midiMapLock_);
+    return midiCCBindings_;
+}
+
+bool VexelAudioProcessor::findMidiCCBindingForParam(const juce::String& paramId, MidiCCNamedBinding& outBinding) const {
+    const juce::ScopedLock sl(midiMapLock_);
+    for (const auto& b : midiCCBindings_) {
+        if (b.paramId == paramId) {
+            outBinding = b;
+            return true;
+        }
+    }
+    return false;
+}
+
+juce::File VexelAudioProcessor::getDefaultMidiMapFile() const {
+    if (midiMapFileOverride_ != juce::File()) {
+        return midiMapFileOverride_;
+    }
+    return juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+        .getChildFile(identity::kCompanyName)
+        .getChildFile(identity::kAppName)
+        .getChildFile("MidiMaps")
+        .getChildFile("default.vexelmidimap");
+}
+
+bool VexelAudioProcessor::saveMidiMapToFile(const juce::File& file) const {
+    if (file == juce::File()) return false;
+    auto parentDir = file.getParentDirectory();
+    if (!parentDir.exists()) {
+        parentDir.createDirectory();
+    }
+    std::vector<MidiCCNamedBinding> copy;
+    juce::String name;
+    {
+        const juce::ScopedLock sl(midiMapLock_);
+        copy = midiCCBindings_;
+        name = activeMidiProfileName_;
+    }
+    auto xml = serializeMidiMapToXml(copy, name);
+    return xml != nullptr && xml->writeTo(file);
+}
+
+bool VexelAudioProcessor::loadMidiMapFromFile(const juce::File& file, bool persistAsDefault) {
+    if (!file.existsAsFile()) return false;
+    auto xml = juce::parseXML(file);
+    if (xml == nullptr) return false;
+
+    std::vector<MidiCCNamedBinding> loaded;
+    juce::String loadedName;
+    if (!deserializeMidiMapFromXml(*xml, loaded, loadedName)) {
+        return false;
+    }
+
+    // Filter out unknown parameter IDs safely
+    std::vector<MidiCCNamedBinding> valid;
+    for (auto& b : loaded) {
+        if (findMappedParamIndex(b.paramId) >= 0) {
+            valid.push_back(std::move(b));
+        }
+    }
+
+    {
+        const juce::ScopedLock sl(midiMapLock_);
+        midiCCBindings_ = std::move(valid);
+        activeMidiProfileName_ = loadedName.isNotEmpty() ? loadedName : file.getFileNameWithoutExtension();
+        if (activeMidiProfileName_ == midiMapProfileName(MidiMapProfile::FactoryDefault)) {
+            activeMidiProfile_ = MidiMapProfile::FactoryDefault;
+        } else if (activeMidiProfileName_ == midiMapProfileName(MidiMapProfile::MpkMiniMk3Absolute)) {
+            activeMidiProfile_ = MidiMapProfile::MpkMiniMk3Absolute;
+        } else if (activeMidiProfileName_ == midiMapProfileName(MidiMapProfile::MpkMiniMk3Relative)) {
+            activeMidiProfile_ = MidiMapProfile::MpkMiniMk3Relative;
+        } else if (activeMidiProfileName_ == midiMapProfileName(MidiMapProfile::MpkMiniMk3Prog1CC1To8)) {
+            activeMidiProfile_ = MidiMapProfile::MpkMiniMk3Prog1CC1To8;
+        } else if (activeMidiProfileName_ == midiMapProfileName(MidiMapProfile::PreSonusAtom)) {
+            activeMidiProfile_ = MidiMapProfile::PreSonusAtom;
+        } else if (activeMidiProfileName_ == midiMapProfileName(MidiMapProfile::MpkMiniAndAtom)) {
+            activeMidiProfile_ = MidiMapProfile::MpkMiniAndAtom;
+        } else {
+            activeMidiProfile_ = MidiMapProfile::Custom;
+        }
+    }
+
+    publishMidiMapToAudioThread();
+    if (persistAsDefault && file != getDefaultMidiMapFile()) {
+        saveDefaultMidiMap();
+    }
+    notifyNonParamStateChanged();
+    return true;
+}
+
+void VexelAudioProcessor::loadDefaultMidiMap() {
+    auto defFile = getDefaultMidiMapFile();
+    if (defFile.existsAsFile() && loadMidiMapFromFile(defFile, false)) {
+        return;
+    }
+    loadMidiMapProfile(MidiMapProfile::FactoryDefault, false);
+}
+
+void VexelAudioProcessor::saveDefaultMidiMap() const {
+    saveMidiMapToFile(getDefaultMidiMapFile());
+}
+
+void VexelAudioProcessor::setProgramChangeEnabled(bool enabled, bool persistGlobally) {
+    programChangeEnabled_.store(enabled, std::memory_order_release);
+    if (persistGlobally) {
+        saveGlobalMidiSettings();
+    }
+    notifyNonParamStateChanged();
+}
+
+void VexelAudioProcessor::loadGlobalMidiSettings() {
+    auto props = createSettingsFile();
+    if (props != nullptr && props->containsKey("midiProgramChangeEnabled")) {
+        programChangeEnabled_.store(props->getBoolValue("midiProgramChangeEnabled", true), std::memory_order_release);
+    } else {
+        programChangeEnabled_.store(true, std::memory_order_release);
+    }
+}
+
+void VexelAudioProcessor::saveGlobalMidiSettings() {
+    auto props = createSettingsFile();
+    if (props != nullptr) {
+        props->setValue("midiProgramChangeEnabled", programChangeEnabled_.load(std::memory_order_acquire));
+        props->saveIfNeeded();
+    }
+}
+
+void VexelAudioProcessor::flushPendingMidiUpdates() {
+    // 1. Complete any captured MIDI Learn binding
+    if (midiLearnCompleted_.exchange(false, std::memory_order_acq_rel)) {
+        int pIdx = midiLearnCapturedParam_.load(std::memory_order_relaxed);
+        int cc   = midiLearnCapturedCC_.load(std::memory_order_relaxed);
+        int ch   = midiLearnCapturedCh_.load(std::memory_order_relaxed);
+        if (pIdx >= 0 && pIdx < mappedParamCount_ && cc >= 0 && cc <= 127) {
+            const juce::String paramId = paramTable_[static_cast<size_t>(pIdx)].paramId;
+            MidiCCMode existingMode = MidiCCMode::Absolute;
+            MidiCCNamedBinding prev{};
+            if (findMidiCCBindingForParam(paramId, prev)) {
+                existingMode = prev.mode;
+            }
+            setMidiCCBinding(cc, ch, paramId, existingMode, kDefaultRelativeSensitivity, true);
+        }
+    }
+
+    // 2. Sync audio-thread MIDI CC updates back into APVTS/GUI/host safely on message thread
+    if (hasPendingMidiParams_.exchange(false, std::memory_order_acq_rel)) {
+        for (int i = 0; i < mappedParamCount_; ++i) {
+            const size_t slot = static_cast<size_t>(i);
+            if (pendingMidiParamDirty_[slot].exchange(0, std::memory_order_acq_rel) != 0) {
+                float norm = std::clamp(pendingMidiParamNorm_[slot].load(std::memory_order_relaxed), 0.0f, 1.0f);
+                paramTable_[slot].param->setValueNotifyingHost(norm);
+            }
+        }
+    }
+
+    // 3. Apply any MIDI Program Change preset switch on the message thread
+    int pc = pendingProgramChange_.exchange(-1, std::memory_order_acq_rel);
+    if (pc >= 0 && programChangeEnabled_.load(std::memory_order_acquire)) {
+        ensureUserPresetsScanned();
+        if (pc < getTotalPresetCount()) {
+            loadPresetByIndex(pc, true);
+        }
+    }
+}
+
+// ==============================================================================
+// Undo / Redo History
+// ==============================================================================
+
+PatchSnapshot VexelAudioProcessor::capturePatchSnapshot() const {
+    PatchSnapshot snap;
+    snap.paramNormValues.reserve(static_cast<size_t>(mappedParamCount_));
+    for (int i = 0; i < mappedParamCount_; ++i) {
+        snap.paramNormValues.push_back(paramTable_[static_cast<size_t>(i)].param->getValue());
+    }
+    snap.modRoutes = synthEngine_.getModMatrix().getAllRoutes();
+    for (int i = 0; i < 3; ++i) {
+        snap.lfoNodes[static_cast<size_t>(i)] = synthEngine_.getLFO(i).getNodes();
+    }
+    snap.presetIndex = currentPresetIndex_.load(std::memory_order_acquire);
+    snap.patchModified = patchModified_.load(std::memory_order_acquire);
+    return snap;
+}
+
+void VexelAudioProcessor::applyPatchSnapshot(const PatchSnapshot& snap) {
+    ScopedSuppressModified suppressMod(suppressModifiedDepth_);
+    ScopedSuppressUndo suppressUndo(suppressUndoDepth_);
+
+    const size_t count = std::min(snap.paramNormValues.size(), static_cast<size_t>(mappedParamCount_));
+    for (size_t i = 0; i < count; ++i) {
+        float targetNorm = std::clamp(snap.paramNormValues[i], 0.0f, 1.0f);
+        if (std::abs(paramTable_[i].param->getValue() - targetNorm) > 1e-5f) {
+            paramTable_[i].param->setValueNotifyingHost(targetNorm);
+        }
+    }
+
+    synthEngine_.getModMatrix().setRoutes(snap.modRoutes);
+    for (int i = 0; i < 3; ++i) {
+        if (snap.lfoNodes[static_cast<size_t>(i)].size() >= 2) {
+            synthEngine_.getLFO(i).setNodes(snap.lfoNodes[static_cast<size_t>(i)]);
+        }
+    }
+
+    currentPresetIndex_.store(snap.presetIndex, std::memory_order_release);
+    patchModified_.store(snap.patchModified, std::memory_order_release);
+    notifyNonParamStateChanged();
+}
+
+void VexelAudioProcessor::commitUndoSnapshot() {
+    if (suppressUndoDepth_.load(std::memory_order_acquire) > 0) {
+        return;
+    }
+    PatchSnapshot snap = capturePatchSnapshot();
+    const juce::ScopedLock sl(undoLock_);
+    undoHistory_.commit(std::move(snap));
+}
+
+void VexelAudioProcessor::resetUndoHistory() {
+    PatchSnapshot snap = capturePatchSnapshot();
+    const juce::ScopedLock sl(undoLock_);
+    undoHistory_.reset(std::move(snap));
+}
+
+bool VexelAudioProcessor::canUndo() const {
+    const juce::ScopedLock sl(undoLock_);
+    return undoHistory_.canUndo();
+}
+
+bool VexelAudioProcessor::canRedo() const {
+    const juce::ScopedLock sl(undoLock_);
+    return undoHistory_.canRedo();
+}
+
+size_t VexelAudioProcessor::getUndoDepth() const {
+    const juce::ScopedLock sl(undoLock_);
+    return undoHistory_.getUndoDepth();
+}
+
+size_t VexelAudioProcessor::getRedoDepth() const {
+    const juce::ScopedLock sl(undoLock_);
+    return undoHistory_.getRedoDepth();
+}
+
+bool VexelAudioProcessor::undo() {
+    PatchSnapshot target;
+    {
+        const juce::ScopedLock sl(undoLock_);
+        const auto* ptr = undoHistory_.undo();
+        if (ptr == nullptr) return false;
+        target = *ptr;
+    }
+    applyPatchSnapshot(target);
+    return true;
+}
+
+bool VexelAudioProcessor::redo() {
+    PatchSnapshot target;
+    {
+        const juce::ScopedLock sl(undoLock_);
+        const auto* ptr = undoHistory_.redo();
+        if (ptr == nullptr) return false;
+        target = *ptr;
+    }
+    applyPatchSnapshot(target);
+    return true;
+}
+
+// ==============================================================================
+// Preset Favorites (Global Persistence)
+// ==============================================================================
+
+void VexelAudioProcessor::loadFavoritePresets() {
+    std::set<juce::String> loaded;
+    auto props = createSettingsFile();
+    if (props != nullptr && props->containsKey("favoritePresets")) {
+        auto raw = props->getValue("favoritePresets");
+        auto lines = juce::StringArray::fromLines(raw);
+        for (const auto& line : lines) {
+            auto trimmed = line.trim();
+            if (trimmed.isNotEmpty()) {
+                loaded.insert(trimmed);
+            }
+        }
+    }
+    const juce::ScopedLock sl(favoritesLock_);
+    favoritePresets_ = std::move(loaded);
+}
+
+void VexelAudioProcessor::saveFavoritePresets() const {
+    juce::StringArray lines;
+    {
+        const juce::ScopedLock sl(favoritesLock_);
+        for (const auto& name : favoritePresets_) {
+            lines.add(name);
+        }
+    }
+    auto props = createSettingsFile();
+    if (props != nullptr) {
+        props->setValue("favoritePresets", lines.joinIntoString("\n"));
+        props->saveIfNeeded();
+    }
+}
+
+bool VexelAudioProcessor::isPresetFavorite(const juce::String& presetName) const {
+    const juce::ScopedLock sl(favoritesLock_);
+    return favoritePresets_.count(presetName.trim()) > 0;
+}
+
+void VexelAudioProcessor::setPresetFavorite(const juce::String& presetName, bool isFavorite) {
+    auto key = presetName.trim();
+    if (key.isEmpty()) return;
+    bool changed = false;
+    {
+        const juce::ScopedLock sl(favoritesLock_);
+        if (isFavorite) {
+            changed = favoritePresets_.insert(key).second;
+        } else {
+            changed = (favoritePresets_.erase(key) > 0);
+        }
+    }
+    if (changed) {
+        saveFavoritePresets();
+        notifyNonParamStateChanged();
+    }
+}
+
+bool VexelAudioProcessor::togglePresetFavorite(const juce::String& presetName) {
+    auto key = presetName.trim();
+    if (key.isEmpty()) return false;
+    bool nowFav = false;
+    {
+        const juce::ScopedLock sl(favoritesLock_);
+        if (favoritePresets_.count(key) > 0) {
+            favoritePresets_.erase(key);
+            nowFav = false;
+        } else {
+            favoritePresets_.insert(key);
+            nowFav = true;
+        }
+    }
+    saveFavoritePresets();
+    notifyNonParamStateChanged();
+    return nowFav;
+}
+
+// ==============================================================================
+// Offline 24-Bit Stereo One-Shot WAV Render (with Full Release & FX Tail)
+// ==============================================================================
+
+bool VexelAudioProcessor::renderOneShotToBuffer(juce::AudioBuffer<float>& outBuffer,
+                                                int midiNote, float velocity,
+                                                double holdSeconds, double maxTailSeconds,
+                                                double sampleRateOverride) const {
+    double sr = sampleRateOverride;
+    if (sr < 8000.0) {
+        sr = getSampleRate();
+    }
+    if (sr < 8000.0) {
+        sr = synthEngine_.getSampleRate();
+    }
+    if (sr < 8000.0) {
+        sr = 44100.0;
+    }
+
+    int clampedNote = std::clamp(midiNote, 0, 127);
+    float clampedVel = std::clamp(velocity, 0.05f, 1.0f);
+    double clampedHold = std::clamp(holdSeconds, 0.05, 10.0);
+    double clampedMaxTail = std::clamp(maxTailSeconds, 0.25, 20.0);
+
+    constexpr int renderBlockSize = 512;
+    SynthEngine offlineEngine;
+    offlineEngine.prepare(sr, renderBlockSize);
+
+    // Clone custom wavetables, modulation routes, and LFO curves into isolated offline engine
+    for (int s = 0; s < kNumCustomSlots; ++s) {
+        juce::MemoryBlock embedded;
+        std::string wtName;
+        if (synthEngine_.getWavetableBank().exportCustomWavetableEmbedded(s, embedded, wtName)) {
+            offlineEngine.getWavetableBank().importCustomWavetableEmbedded(
+                s, embedded, wtName, synthEngine_.getWavetableBank().getCustomWavetablePath(s)
+            );
+        }
+    }
+    offlineEngine.getModMatrix().setRoutes(synthEngine_.getModMatrix().getAllRoutes());
+    for (int i = 0; i < 3; ++i) {
+        offlineEngine.getLFO(i).setNodes(synthEngine_.getLFO(i).getNodes());
+    }
+    syncParametersToTargetEngine(offlineEngine);
+    offlineEngine.reset();
+
+    const int holdSamples = std::max(renderBlockSize, static_cast<int>(std::round(clampedHold * sr)));
+    const int maxTotalSamples = holdSamples + static_cast<int>(std::round(clampedMaxTail * sr));
+    const int silenceThresholdSamples = std::max(2048, static_cast<int>(std::round(0.06 * sr)));
+
+    std::vector<float> leftSamples;
+    std::vector<float> rightSamples;
+    leftSamples.reserve(static_cast<size_t>(std::min(maxTotalSamples, holdSamples + static_cast<int>(sr * 2.0))));
+    rightSamples.reserve(leftSamples.capacity());
+
+    juce::AudioBuffer<float> blockBuf(2, renderBlockSize);
+    juce::MidiBuffer midiBuf;
+
+    int renderedSamples = 0;
+    bool noteOffSent = false;
+    int consecutiveSilentSamples = 0;
+    int lastAudibleSample = 0;
+
+    while (renderedSamples < maxTotalSamples) {
+        int chunk = std::min(renderBlockSize, maxTotalSamples - renderedSamples);
+        blockBuf.setSize(2, chunk, false, false, true);
+        blockBuf.clear();
+        midiBuf.clear();
+
+        if (renderedSamples == 0) {
+            midiBuf.addEvent(juce::MidiMessage::noteOn(1, clampedNote, clampedVel), 0);
+        }
+        if (!noteOffSent && holdSamples >= renderedSamples && holdSamples < renderedSamples + chunk) {
+            midiBuf.addEvent(juce::MidiMessage::noteOff(1, clampedNote, 0.0f), holdSamples - renderedSamples);
+            noteOffSent = true;
+        }
+
+        offlineEngine.renderBlock(blockBuf, midiBuf, 120.0);
+
+        const float* chL = blockBuf.getReadPointer(0);
+        const float* chR = blockBuf.getReadPointer(1);
+        for (int i = 0; i < chunk; ++i) {
+            float l = std::isfinite(chL[i]) ? chL[i] : 0.0f;
+            float r = std::isfinite(chR[i]) ? chR[i] : 0.0f;
+            leftSamples.push_back(l);
+            rightSamples.push_back(r);
+
+            float peak = std::max(std::abs(l), std::abs(r));
+            if (peak > 1e-4f) {
+                lastAudibleSample = renderedSamples + i + 1;
+                consecutiveSilentSamples = 0;
+            } else if (noteOffSent && offlineEngine.getActiveVoiceCount() == 0) {
+                ++consecutiveSilentSamples;
+            }
+        }
+
+        renderedSamples += chunk;
+
+        if (noteOffSent && offlineEngine.getActiveVoiceCount() == 0 && consecutiveSilentSamples >= silenceThresholdSamples) {
+            break;
+        }
+    }
+
+    int padSamples = static_cast<int>(std::round(0.02 * sr));
+    int finalLength = std::clamp(std::max(holdSamples, lastAudibleSample + padSamples),
+                                 renderBlockSize,
+                                 static_cast<int>(leftSamples.size()));
+
+    outBuffer.setSize(2, finalLength, false, true, false);
+    std::copy(leftSamples.begin(), leftSamples.begin() + finalLength, outBuffer.getWritePointer(0));
+    std::copy(rightSamples.begin(), rightSamples.begin() + finalLength, outBuffer.getWritePointer(1));
+    return finalLength > 0;
+}
+
+bool VexelAudioProcessor::exportOneShotToWav(const juce::File& targetFile,
+                                             int midiNote, float velocity,
+                                             double holdSeconds, double maxTailSeconds,
+                                             double sampleRateOverride) const {
+    if (targetFile == juce::File()) return false;
+
+    double sr = sampleRateOverride;
+    if (sr < 8000.0) sr = getSampleRate();
+    if (sr < 8000.0) sr = synthEngine_.getSampleRate();
+    if (sr < 8000.0) sr = 44100.0;
+
+    juce::AudioBuffer<float> rendered;
+    if (!renderOneShotToBuffer(rendered, midiNote, velocity, holdSeconds, maxTailSeconds, sr)) {
+        return false;
+    }
+
+    auto parentDir = targetFile.getParentDirectory();
+    if (!parentDir.exists()) {
+        parentDir.createDirectory();
+    }
+    targetFile.deleteFile();
+
+    std::unique_ptr<juce::FileOutputStream> outStream(targetFile.createOutputStream());
+    if (outStream == nullptr || !outStream->openedOk()) {
+        return false;
+    }
+
+    juce::WavAudioFormat wavFormat;
+    std::unique_ptr<juce::AudioFormatWriter> writer(
+        wavFormat.createWriterFor(outStream.get(), sr, 2, 24, {}, 0)
+    );
+    if (writer == nullptr) {
+        return false;
+    }
+    outStream.release(); // writer now owns the stream
+    return writer->writeFromAudioSampleBuffer(rendered, 0, rendered.getNumSamples());
 }
 
 } // namespace vexel

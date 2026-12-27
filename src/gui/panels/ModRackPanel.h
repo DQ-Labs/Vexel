@@ -9,8 +9,12 @@ namespace vexel {
 
 class ModRackPanel : public PanelComponent {
 public:
-    ModRackPanel(VexelAudioProcessor& proc, const ModCallbacks& modCb, std::function<void()> onLfoEdited)
-        : processor_(proc), onLfoEdited_(std::move(onLfoEdited)) {
+    ModRackPanel(VexelAudioProcessor& proc, const ModCallbacks& modCb,
+                 std::function<void()> onLfoEdited,
+                 std::function<void(ModSource)> onModSourceClicked = {})
+        : processor_(proc),
+          onLfoEdited_(std::move(onLfoEdited)),
+          onModSourceClicked_(std::move(onModSourceClicked)) {
         auto& apvts = processor_.getAPVTS();
 
         const char* mTabs[] = { "ENV 1", "ENV 2", "ENV 3", "LFO 1", "LFO 2", "LFO 3" };
@@ -23,7 +27,28 @@ public:
             b->setColour(juce::TextButton::buttonColourId, (i == 0) ? Colors::panelHeader : Colors::panelBg);
             b->setColour(juce::TextButton::textColourOffId, (i == 0) ? Colors::neonCyan : Colors::textSecondary);
             b->onClick = [this, i]() { selectTab(i); };
+            b->onSourceClicked = [this](ModSource src) {
+                if (onModSourceClicked_) onModSourceClicked_(src);
+            };
             addAndMakeVisible(b);
+        }
+
+        // Performance modulation source drag badges (Velocity, Aftertouch / Pad Pressure, Mod Wheel)
+        struct PerfSrcSpec { const char* label; const char* tip; ModSource src; };
+        const PerfSrcSpec perfSpecs[] = {
+            { "VEL", "Velocity - click to highlight targets | drag onto any knob", ModSource::Velocity },
+            { "AT",  "Aftertouch / Pad Pressure (Mono & Poly) - click to highlight | drag onto any knob", ModSource::Aftertouch },
+            { "MW",  "Mod Wheel (CC1) - click to highlight targets | drag onto any knob", ModSource::ModWheel }
+        };
+        for (const auto& spec : perfSpecs) {
+            auto* pb = perfSrcBtns_.add(new ModSourceButton(spec.label, spec.src));
+            pb->setTooltip(spec.tip);
+            pb->setColour(juce::TextButton::buttonColourId, Colors::panelHeader);
+            pb->setColour(juce::TextButton::textColourOffId, (spec.src == ModSource::Aftertouch) ? Colors::neonOrange : Colors::neonYellow);
+            pb->onSourceClicked = [this](ModSource src) {
+                if (onModSourceClicked_) onModSourceClicked_(src);
+            };
+            addAndMakeVisible(pb);
         }
 
         // Envelope Editor
@@ -72,6 +97,9 @@ public:
             processor_.markPatchModified();
             if (onLfoEdited_) onLfoEdited_();
         };
+        lfoEditorView_.onEditGestureEnded = [this]() {
+            processor_.commitUndoSnapshot();
+        };
         addChildComponent(lfoEditorView_);
 
         addChildComponent(lfoControlsHolder_);
@@ -118,6 +146,10 @@ public:
         for (int i = 0; i < modTabs_.size(); ++i) {
             modTabs_[i]->setBounds(tabRow.removeFromLeft(68));
             tabRow.removeFromLeft(4);
+        }
+        for (int i = perfSrcBtns_.size() - 1; i >= 0; --i) {
+            perfSrcBtns_[i]->setBounds(tabRow.removeFromRight(46));
+            tabRow.removeFromRight(4);
         }
 
         area.removeFromTop(4);
@@ -170,6 +202,12 @@ public:
         auto& apvts = processor_.getAPVTS();
         if (isEnv) {
             auto ids = getActiveEnvIds();
+            envAtk_.slider.setParamId(ids[0].getParamID());
+            envHold_.slider.setParamId(ids[1].getParamID());
+            envDec_.slider.setParamId(ids[2].getParamID());
+            envSus_.slider.setParamId(ids[3].getParamID());
+            envRel_.slider.setParamId(ids[4].getParamID());
+            envCurve_.slider.setParamId(ids[5].getParamID());
             envAtk_.attachment   = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, ids[0].getParamID(), envAtk_.slider);
             envHold_.attachment  = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, ids[1].getParamID(), envHold_.slider);
             envDec_.attachment   = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, ids[2].getParamID(), envDec_.slider);
@@ -184,6 +222,7 @@ public:
             juce::ParameterID pSync = (lfoIdx == 0) ? ID::lfo1_sync : ((lfoIdx == 1) ? ID::lfo2_sync : ID::lfo3_sync);
             juce::ParameterID pDiv  = (lfoIdx == 0) ? ID::lfo1_div  : ((lfoIdx == 1) ? ID::lfo2_div  : ID::lfo3_div);
 
+            lfoRate_.slider.setParamId(pRate.getParamID());
             lfoRate_.attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, pRate.getParamID(), lfoRate_.slider);
             lfoModeAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(apvts, pMode.getParamID(), lfoModeBox_);
             lfoSyncAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(apvts, pSync.getParamID(), lfoSyncToggle_);
@@ -215,7 +254,20 @@ public:
         }
     }
 
-    void updateTelemetry(const VisualSnapshot& snap) {
+    void setHighlightedModSource(ModSource src) {
+        for (auto* mb : modTabs_) {
+            mb->setHighlightActive(src != ModSource::None && mb->getModSource() == src);
+        }
+        for (auto* pb : perfSrcBtns_) {
+            pb->setHighlightActive(src != ModSource::None && pb->getModSource() == src);
+        }
+    }
+
+    void updateTelemetry(const VisualSnapshot& snap,
+                         const juce::String& learnParamId,
+                         const std::vector<MidiCCNamedBinding>& midiBindings,
+                         const ModulationMatrix& matrix,
+                         ModSource highlightedSrc) {
         if (activeTab_ == 0)      envEditorView_.setPlayhead(snap.env1_state, snap.env1_stageProgress, snap.env1_val);
         else if (activeTab_ == 1) envEditorView_.setPlayhead(snap.env2_state, snap.env2_stageProgress, snap.env2_val);
         else if (activeTab_ == 2) envEditorView_.setPlayhead(snap.env3_state, snap.env3_stageProgress, snap.env3_val);
@@ -223,6 +275,11 @@ public:
         else if (activeTab_ == 4) lfoEditorView_.setPhase(snap.lfo2_phase);
         else if (activeTab_ == 5) lfoEditorView_.setPhase(snap.lfo3_phase);
         updateLfoSyncVisualState();
+
+        LabeledKnob* allKnobs[7] = { &envAtk_, &envHold_, &envDec_, &envSus_, &envRel_, &envCurve_, &lfoRate_ };
+        for (auto* k : allKnobs) {
+            syncSliderMidiAndHighlight(k->slider, learnParamId, midiBindings, matrix, highlightedSrc);
+        }
     }
 
     void updateLfoSyncVisualState() {
@@ -250,8 +307,10 @@ private:
 
     VexelAudioProcessor& processor_;
     std::function<void()> onLfoEdited_;
+    std::function<void(ModSource)> onModSourceClicked_;
 
-    juce::OwnedArray<juce::TextButton> modTabs_;
+    juce::OwnedArray<ModSourceButton> modTabs_;
+    juce::OwnedArray<ModSourceButton> perfSrcBtns_;
     int activeTab_ = 0;
 
     EnvelopeEditorView envEditorView_;

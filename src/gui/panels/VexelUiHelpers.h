@@ -15,13 +15,43 @@ struct ModCallbacks {
     std::function<void(ModSource, ModDest)> onDrop;
     std::function<void(ModDest, float)> onAdjust;
     std::function<void(ModDest)> onClear;
+    std::function<void(const juce::String&)> onMidiLearn;
+    std::function<void()> onMidiLearnCancel;
+    std::function<void(const juce::String&)> onMidiClear;
+    std::function<void(const juce::String&, MidiCCMode)> onMidiModeChange;
 };
+
+// Short uppercase target names for Dynamic Macro Labels (M1-M4)
+inline const char* getShortModDestLabel(ModDest dst) noexcept {
+    switch (dst) {
+        case ModDest::OscA_Pitch:         return "A PITCH";
+        case ModDest::OscA_WTPos:         return "A POS";
+        case ModDest::OscA_Warp:          return "A WARP";
+        case ModDest::OscA_Pan:           return "A PAN";
+        case ModDest::OscA_Level:         return "A LVL";
+        case ModDest::OscB_Pitch:         return "B PITCH";
+        case ModDest::OscB_WTPos:         return "B POS";
+        case ModDest::OscB_Warp:          return "B WARP";
+        case ModDest::OscB_Pan:           return "B PAN";
+        case ModDest::OscB_Level:         return "B LVL";
+        case ModDest::Sub_Level:          return "SUB LVL";
+        case ModDest::Noise_Level:        return "NOISE";
+        case ModDest::Filter_Cutoff:      return "CUTOFF";
+        case ModDest::Filter_Resonance:   return "RES";
+        case ModDest::Filter_Drive:       return "F DRIVE";
+        case ModDest::FX_DistortionDrive: return "DIST";
+        case ModDest::FX_ChorusDepth:     return "CHORUS";
+        case ModDest::FX_DelayMix:        return "DELAY";
+        case ModDest::FX_ReverbMix:       return "REVERB";
+        default:                          return "";
+    }
+}
 
 // Single source of truth for Modulation Matrix source/destination display labels
 inline const std::array<const char*, static_cast<size_t>(ModSource::Count)>& getModSourceNames() noexcept {
     static constexpr std::array<const char*, static_cast<size_t>(ModSource::Count)> kNames = {
         "None", "Env 1", "Env 2", "Env 3", "LFO 1", "LFO 2", "LFO 3",
-        "Velocity", "Mod Wheel", "Pitch Bend", "Macro 1", "Macro 2", "Macro 3", "Macro 4"
+        "Velocity", "Mod Wheel", "Pitch Bend", "Macro 1", "Macro 2", "Macro 3", "Macro 4", "Aftertouch"
     };
     return kNames;
 }
@@ -137,8 +167,25 @@ public:
     ModSourceButton(const juce::String& text, ModSource src)
         : juce::TextButton(text), source_(src) {}
 
+    ModSource getModSource() const noexcept { return source_; }
+
+    void setHighlightActive(bool active) {
+        if (highlightActive_ != active) {
+            highlightActive_ = active;
+            repaint();
+        }
+    }
+
+    std::function<void(ModSource)> onSourceClicked;
+
+    void mouseDown(const juce::MouseEvent& e) override {
+        didDrag_ = false;
+        juce::TextButton::mouseDown(e);
+    }
+
     void mouseDrag(const juce::MouseEvent& e) override {
         if (e.getDistanceFromDragStart() > 4 && source_ != ModSource::None) {
+            didDrag_ = true;
             if (auto* container = juce::DragAndDropContainer::findParentDragContainerFor(this)) {
                 if (!container->isDragAndDropActive()) {
                     container->startDragging("ModSource:" + juce::String(static_cast<int>(source_)), this);
@@ -148,9 +195,55 @@ public:
         juce::TextButton::mouseDrag(e);
     }
 
+    void mouseUp(const juce::MouseEvent& e) override {
+        bool wasClick = !didDrag_ && e.mods.isLeftButtonDown() && getLocalBounds().contains(e.getPosition());
+        juce::TextButton::mouseUp(e);
+        if (wasClick && onSourceClicked && source_ != ModSource::None) {
+            onSourceClicked(source_);
+        }
+    }
+
+    void paintButton(juce::Graphics& g, bool shouldDrawButtonAsHighlighted, bool shouldDrawButtonAsDown) override {
+        juce::TextButton::paintButton(g, shouldDrawButtonAsHighlighted, shouldDrawButtonAsDown);
+        if (highlightActive_) {
+            g.setColour(Colors::neonYellow);
+            g.drawRoundedRectangle(getLocalBounds().toFloat().reduced(0.8f), 4.0f, 1.6f);
+        }
+    }
+
 private:
     ModSource source_ = ModSource::None;
+    bool didDrag_ = false;
+    bool highlightActive_ = false;
 };
+
+inline void syncSliderMidiAndHighlight(
+    VexelSlider& slider,
+    const juce::String& learnParamId,
+    const std::vector<MidiCCNamedBinding>& bindings,
+    const ModulationMatrix& matrix,
+    ModSource highlightedSrc
+) {
+    const auto& pid = slider.getParamId();
+    slider.setMidiLearning(pid.isNotEmpty() && pid == learnParamId);
+
+    int mappedCC = -1;
+    MidiCCMode mappedMode = MidiCCMode::Absolute;
+    if (pid.isNotEmpty()) {
+        for (const auto& b : bindings) {
+            if (b.paramId == pid) {
+                mappedCC = b.ccNumber;
+                mappedMode = b.mode;
+                break;
+            }
+        }
+    }
+    slider.setMidiMapping(mappedCC, mappedMode);
+
+    bool hl = (highlightedSrc != ModSource::None && slider.getModDest() != ModDest::None
+               && matrix.hasRoute(highlightedSrc, slider.getModDest()));
+    slider.setSourceHighlighted(hl);
+}
 
 // Reusable labelled rotary knob with APVTS attachment and optional drag-and-drop modulation support
 struct LabeledKnob {
@@ -172,6 +265,11 @@ struct LabeledKnob {
         forceCompact = compactMode;
         slider.setAccentColour(accent);
         slider.setModDest(modDest);
+        slider.setParamId(paramId.getParamID());
+        slider.onMidiLearnRequested = modCb.onMidiLearn;
+        slider.onMidiLearnCancelled = modCb.onMidiLearnCancel;
+        slider.onMidiCCCleared = modCb.onMidiClear;
+        slider.onMidiCCModeChanged = modCb.onMidiModeChange;
         if (modDest != ModDest::None) {
             slider.onModulationDropped = modCb.onDrop;
             slider.onModDepthAdjusted = modCb.onAdjust;

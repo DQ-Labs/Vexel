@@ -14,7 +14,7 @@ PresetBrowserView::PresetBrowserView(VexelAudioProcessor& proc)
     addAndMakeVisible(catHeaderLabel_);
 
     const juce::String categories[] = {
-        "All", "Basic", "Bass", "Lead", "Pad", "Pluck", "Brass", "Strings", "Keys", "FX & Arp", "User Presets"
+        "All", "Favorites", "Basic", "Bass", "Lead", "Pad", "Pluck", "Brass", "Strings", "Keys", "FX & Arp", "User Presets"
     };
 
     for (const auto& cat : categories) {
@@ -22,13 +22,15 @@ PresetBrowserView::PresetBrowserView(VexelAudioProcessor& proc)
         btn->setButtonText(cat);
         bool initSel = (cat == activeCategory_);
         btn->setColour(juce::TextButton::buttonColourId, initSel ? Colors::panelHeader : Colors::panelBg);
-        btn->setColour(juce::TextButton::textColourOffId, initSel ? Colors::neonCyan : Colors::textSecondary);
+        btn->setColour(juce::TextButton::textColourOffId, initSel ? Colors::neonCyan : (cat == "Favorites" ? Colors::neonYellow : Colors::textSecondary));
         btn->onClick = [this, cat]() {
             activeCategory_ = cat;
             for (auto* b : catButtons_) {
                 bool sel = (b->getButtonText() == cat);
+                bool isFavBtn = (b->getButtonText() == "Favorites");
                 b->setColour(juce::TextButton::buttonColourId, sel ? Colors::panelHeader : Colors::panelBg);
-                b->setColour(juce::TextButton::textColourOffId, sel ? Colors::neonCyan : Colors::textSecondary);
+                b->setColour(juce::TextButton::textColourOffId, sel ? (isFavBtn ? Colors::neonYellow : Colors::neonCyan)
+                                                                    : (isFavBtn ? Colors::neonYellow.withAlpha(0.75f) : Colors::textSecondary));
             }
             applyFilter();
         };
@@ -131,6 +133,24 @@ PresetBrowserView::PresetBrowserView(VexelAudioProcessor& proc)
     nameLabel_.setFont(juce::FontOptions(17.0f, juce::Font::bold));
     nameLabel_.setColour(juce::Label::textColourId, Colors::textPrimary);
     addAndMakeVisible(nameLabel_);
+
+    favoriteBtn_.setTooltip("Toggle Favorite preset");
+    favoriteBtn_.setColour(juce::TextButton::buttonColourId, Colors::panelHeader);
+    favoriteBtn_.setColour(juce::TextButton::textColourOffId, Colors::textSecondary);
+    favoriteBtn_.onClick = [this]() {
+        if (selectedPresetIdx_ >= 0 && selectedPresetIdx_ < static_cast<int>(filteredIndices_.size())) {
+            int actualIdx = filteredIndices_[static_cast<size_t>(selectedPresetIdx_)];
+            auto presets = processor_.getPresets();
+            if (actualIdx >= 0 && actualIdx < static_cast<int>(presets.size())) {
+                processor_.togglePresetFavorite(presets[static_cast<size_t>(actualIdx)].name);
+                applyFilter();
+                if (activeCategory_ != "Favorites") {
+                    selectPreset(actualIdx);
+                }
+            }
+        }
+    };
+    addAndMakeVisible(favoriteBtn_);
 
     catBadgeLabel_.setFont(juce::FontOptions(11.0f, juce::Font::bold));
     catBadgeLabel_.setColour(juce::Label::textColourId, Colors::neonCyan);
@@ -300,7 +320,7 @@ void PresetBrowserView::startAudition(int actualIdx) {
         isAuditioning_ = true;
     }
 
-    processor_.loadPresetByIndex(actualIdx);
+    processor_.loadPresetByIndex(actualIdx, false);
     processor_.getKeyboardState().noteOn(1, 60, 0.85f);
     startTimer(1200); // 1.2s non-destructive audition
 }
@@ -374,6 +394,8 @@ void PresetBrowserView::applyFilter() {
         bool catMatch = false;
         if (activeCategory_ == "All") {
             catMatch = true;
+        } else if (activeCategory_ == "Favorites") {
+            catMatch = processor_.isPresetFavorite(p.name);
         } else if (activeCategory_ == "User Presets") {
             catMatch = p.isUserPreset;
         } else if (activeCategory_ == "FX & Arp") {
@@ -427,12 +449,19 @@ void PresetBrowserView::updateInspector(const Preset* p) {
         macro3Label_.setText("", juce::dontSendNotification);
         macro4Label_.setText("", juce::dontSendNotification);
         tagsLabel_.setText("", juce::dontSendNotification);
+        favoriteBtn_.setEnabled(false);
+        favoriteBtn_.setColour(juce::TextButton::textColourOffId, Colors::textSecondary);
         deletePresetBtn_.setEnabled(false);
         repaint();
         return;
     }
 
     nameLabel_.setText(p->name, juce::dontSendNotification);
+    bool isFav = processor_.isPresetFavorite(p->name);
+    favoriteBtn_.setEnabled(true);
+    favoriteBtn_.setButtonText(isFav ? "FAV *" : "FAV");
+    favoriteBtn_.setColour(juce::TextButton::buttonColourId, isFav ? Colors::neonYellow.withAlpha(0.22f) : Colors::panelHeader);
+    favoriteBtn_.setColour(juce::TextButton::textColourOffId, isFav ? Colors::neonYellow : Colors::textSecondary);
     catBadgeLabel_.setText(p->category + (p->subCategory.isNotEmpty() ? " // " + p->subCategory : ""), juce::dontSendNotification);
     authorLabel_.setText("By " + p->author, juce::dontSendNotification);
 
@@ -497,16 +526,28 @@ void PresetBrowserView::paintListBoxItem(int rowNumber, juce::Graphics& g, int w
         }
     }
 
-    // Play icon ▶ at x = 10
+    // Play icon at x = 10
     g.setColour(rowIsSelected ? Colors::neonCyan : Colors::textSecondary);
     juce::Path playIcon;
-    playIcon.addTriangle(12.0f, height * 0.5f - 4.5f, 12.0f, height * 0.5f + 4.5f, 19.0f, height * 0.5f);
+    playIcon.addTriangle(10.0f, height * 0.5f - 4.5f, 10.0f, height * 0.5f + 4.5f, 17.0f, height * 0.5f);
     g.fillPath(playIcon);
 
-    // Name at x = 32
+    // Clickable Favorite Star at x = 28
+    bool isFav = processor_.isPresetFavorite(p.name);
+    juce::Path favStar;
+    favStar.addStar({ 31.0f, static_cast<float>(height) * 0.5f }, 5, 2.7f, 6.0f, 0.0f);
+    if (isFav) {
+        g.setColour(Colors::neonYellow);
+        g.fillPath(favStar);
+    } else {
+        g.setColour(Colors::panelBorder.brighter(0.35f));
+        g.strokePath(favStar, juce::PathStrokeType(1.1f));
+    }
+
+    // Name at x = 44
     g.setColour(rowIsSelected ? Colors::textPrimary : Colors::textPrimary.withAlpha(0.9f));
     g.setFont(juce::FontOptions(11.5f, rowIsSelected ? juce::Font::bold : juce::Font::plain));
-    g.drawText(p.name, 32, 0, 220, height, juce::Justification::centredLeft, true);
+    g.drawText(p.name, 44, 0, 210, height, juce::Justification::centredLeft, true);
 
     // Category Badge at x = 260
     auto badgeArea = juce::Rectangle<float>(260.0f, height * 0.5f - 8.0f, 75.0f, 16.0f);
@@ -535,8 +576,16 @@ void PresetBrowserView::listBoxItemClicked(int row, const juce::MouseEvent& e) {
         }
 
         // Click on play triangle triggers audition load & sound (fixes N-1)
-        if (e.x < 30) {
+        if (e.x < 22) {
             startAudition(actualIdx);
+        } else if (e.x >= 22 && e.x < 42) {
+            if (actualIdx >= 0 && actualIdx < static_cast<int>(presets.size())) {
+                processor_.togglePresetFavorite(presets[static_cast<size_t>(actualIdx)].name);
+                applyFilter();
+                if (activeCategory_ != "Favorites") {
+                    selectPreset(actualIdx);
+                }
+            }
         }
     }
 }
@@ -611,7 +660,8 @@ void PresetBrowserView::resized() {
     int col3W = totalW - col3X - 8;
 
     inspectorHeaderLabel_.setBounds(col3X, 8, col3W, 20);
-    nameLabel_.setBounds(col3X, 32, col3W, 24);
+    nameLabel_.setBounds(col3X, 32, col3W - 54, 24);
+    favoriteBtn_.setBounds(col3X + col3W - 50, 32, 50, 22);
     catBadgeLabel_.setBounds(col3X, 58, col3W, 18);
     authorLabel_.setBounds(col3X, 78, col3W, 16);
     ratingLabel_.setBounds(col3X, 96, col3W, 18);

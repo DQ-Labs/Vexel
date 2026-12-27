@@ -48,6 +48,10 @@ struct SynthVoice {
     // Per-voice LFO phase state for Trigger and Envelope modes (polyphonic LFOs)
     std::array<float, 3> lfoPhase_{ 0.0f, 0.0f, 0.0f };
     std::array<bool, 3> lfoStopped_{ false, false, false };
+
+    // Per-voice smoothed Aftertouch (supports both Channel Pressure and Polyphonic Key Pressure)
+    juce::SmoothedValue<float> smAftertouch{ 0.0f };
+    float aftertouchVal = 0.0f;
 };
 
 struct VisualSnapshot {
@@ -99,7 +103,10 @@ public:
     void setSustainPedal(bool down);
     void setPitchBend(float bendFactor); // -1 to +1
     void setModWheel(float wheel01);     // 0 to 1
+    void setChannelPressure(float pressure01) noexcept;            // 0 to 1 (mono aftertouch)
+    void setPolyAftertouch(int midiNote, float pressure01) noexcept; // 0 to 1 (poly key pressure)
     void setGlideTime(float glideSec);
+    void setIgnoreCC1ModWheel(bool ignore) noexcept { ignoreCC1ModWheel_.store(ignore, std::memory_order_relaxed); }
 
     // Audio block processing
     void renderBlock(juce::AudioBuffer<float>& outputBuffer, juce::MidiBuffer& midiMessages, double bpm = 120.0);
@@ -218,6 +225,8 @@ private:
     uint32_t voiceTimestampCounter_ = 0;
     std::atomic<float> pitchBendNorm_{ 0.0f }; // normalized -1..+1, scaled by voicing_pb_range
     std::atomic<float> modWheel_{ 0.0f };
+    std::atomic<bool> ignoreCC1ModWheel_{ false };
+    float channelPressure_ = 0.0f;
     float glideTimeSec_ = 0.0f;
     float lastNotePitchHz_ = -1.0f;
     bool hasLastNote_ = false;
@@ -254,6 +263,7 @@ private:
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> smFilterCutoff_{ 2000.0f };
     juce::SmoothedValue<float> smFilterRes_{ 0.2f };
     juce::SmoothedValue<float> smFilterDrive_{ 0.0f };
+    std::array<juce::SmoothedValue<float>, kNumMacros> smMacros_{};
 
     TripleBuffer<VisualSnapshot> visualSnapshotBuffer_;
 };

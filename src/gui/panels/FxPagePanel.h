@@ -123,7 +123,9 @@ public:
         layoutQuadCard(reverbPanel_, reverbToggle_, reverbSize_, reverbDamp_,  reverbWidth_, reverbMix_);
     }
 
-    void updateModRings(const ModulationMatrix& matrix, const VisualSnapshot& snap) {
+    void updateModRings(const ModulationMatrix& matrix, const VisualSnapshot& snap,
+                        const juce::String& learnParamId, const std::vector<MidiCCNamedBinding>& midiBindings,
+                        ModSource highlightedSrc) {
         distDrive_.slider.setModulation(matrix.getModulationRange(ModDest::FX_DistortionDrive),
                                         snap.liveModOffsets[static_cast<size_t>(ModDest::FX_DistortionDrive)]);
         chorusDepth_.slider.setModulation(matrix.getModulationRange(ModDest::FX_ChorusDepth),
@@ -132,6 +134,16 @@ public:
                                        snap.liveModOffsets[static_cast<size_t>(ModDest::FX_DelayMix)]);
         reverbMix_.slider.setModulation(matrix.getModulationRange(ModDest::FX_ReverbMix),
                                         snap.liveModOffsets[static_cast<size_t>(ModDest::FX_ReverbMix)]);
+
+        LabeledKnob* allKnobs[14] = {
+            &distDrive_, &distMix_,
+            &chorusRate_, &chorusDepth_, &chorusFb_, &chorusMix_,
+            &delayTime_, &delayFb_, &delayDamp_, &delayMix_,
+            &reverbSize_, &reverbDamp_, &reverbWidth_, &reverbMix_
+        };
+        for (auto* k : allKnobs) {
+            syncSliderMidiAndHighlight(k->slider, learnParamId, midiBindings, matrix, highlightedSrc);
+        }
     }
 
 private:

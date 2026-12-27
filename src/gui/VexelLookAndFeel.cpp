@@ -31,17 +31,37 @@ void VexelLookAndFeel::drawRotarySlider(
     float modDepth = 0.0f;
     float modCurrent = 0.0f;
     bool isDragOver = false;
+    bool isMidiLearning = false;
+    bool isSourceHighlighted = false;
+    int mappedCC = -1;
     if (auto* vs = dynamic_cast<VexelSlider*>(&slider)) {
         accent = vs->getAccentColour();
         modDepth = vs->getModDepth();
         modCurrent = vs->getModCurrent();
         isDragOver = vs->isModDragOver();
+        isMidiLearning = vs->isMidiLearning();
+        isSourceHighlighted = vs->isSourceHighlighted();
+        mappedCC = vs->getMappedMidiCC();
     }
 
     // 1. Outer Modulation Ring Track
     float outerR = radius;
     float innerR = radius - 3.5f;
     float trackAngleSpread = rotaryEndAngle - rotaryStartAngle;
+
+    if (isSourceHighlighted) {
+        g.setColour(Colors::neonYellow.withAlpha(0.22f));
+        g.fillEllipse(cx - outerR - 1.5f, cy - outerR - 1.5f, (outerR + 1.5f) * 2.0f, (outerR + 1.5f) * 2.0f);
+        g.setColour(Colors::neonYellow);
+        g.drawEllipse(cx - outerR - 0.5f, cy - outerR - 0.5f, (outerR + 0.5f) * 2.0f, (outerR + 0.5f) * 2.0f, 1.8f);
+    }
+
+    if (isMidiLearning) {
+        g.setColour(Colors::neonOrange.withAlpha(0.28f));
+        g.fillEllipse(cx - outerR - 1.5f, cy - outerR - 1.5f, (outerR + 1.5f) * 2.0f, (outerR + 1.5f) * 2.0f);
+        g.setColour(Colors::neonOrange);
+        g.drawEllipse(cx - outerR - 0.5f, cy - outerR - 0.5f, (outerR + 0.5f) * 2.0f, (outerR + 0.5f) * 2.0f, 2.0f);
+    }
 
     if (isDragOver) {
         g.setColour(Colors::neonYellow.withAlpha(0.25f));
@@ -105,6 +125,22 @@ void VexelLookAndFeel::drawRotarySlider(
 
     g.setColour(Colors::knobPointer);
     g.strokePath(p, juce::PathStrokeType(2.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+    // 4. MIDI Learn badge or subtle MIDI-mapped dot
+    if (isMidiLearning) {
+        auto pill = juce::Rectangle<float>(cx - 13.0f, cy - 6.0f, 26.0f, 12.0f);
+        g.setColour(Colors::bgChassis.withAlpha(0.92f));
+        g.fillRoundedRectangle(pill, 3.0f);
+        g.setColour(Colors::neonOrange);
+        g.drawRoundedRectangle(pill, 3.0f, 1.0f);
+        g.setFont(juce::FontOptions(8.0f, juce::Font::bold));
+        g.drawText("LRN", pill, juce::Justification::centred, false);
+    } else if (mappedCC >= 0) {
+        float dotX = cx + outerR * 0.72f;
+        float dotY = cy + outerR * 0.72f;
+        g.setColour(Colors::neonGreen.withAlpha(0.85f));
+        g.fillEllipse(dotX - 2.0f, dotY - 2.0f, 4.0f, 4.0f);
+    }
 }
 
 void VexelLookAndFeel::drawComboBox(
@@ -184,6 +220,20 @@ void VexelLookAndFeel::drawButtonBackground(
 
     g.setColour(button.getToggleState() ? Colors::neonCyan : Colors::panelBorder);
     g.drawRoundedRectangle(r.reduced(0.5f), 4.0f, 1.0f);
+}
+
+void VexelLookAndFeel::drawButtonText(
+    juce::Graphics& g, juce::TextButton& button,
+    bool /*shouldDrawButtonAsHighlighted*/, bool /*shouldDrawButtonAsDown*/
+) {
+    auto font = juce::Font(juce::FontOptions(std::clamp(static_cast<float>(button.getHeight()) * 0.48f, 9.5f, 12.5f), juce::Font::bold));
+    g.setFont(font);
+    g.setColour(button.findColour(button.getToggleState() ? juce::TextButton::textColourOnId
+                                                          : juce::TextButton::textColourOffId)
+                    .withMultipliedAlpha(button.isEnabled() ? 1.0f : 0.5f));
+
+    auto textArea = button.getLocalBounds().reduced(3, 1);
+    g.drawFittedText(button.getButtonText(), textArea, juce::Justification::centred, 1, 0.85f);
 }
 
 void VexelLookAndFeel::drawToggleButton(

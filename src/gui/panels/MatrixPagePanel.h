@@ -40,7 +40,7 @@ public:
             row.depthSlider.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 14);
             addAndMakeVisible(row.depthSlider);
 
-            auto updateSlot = [this, i]() {
+            auto updateSlot = [this, i](bool commitUndo) {
                 auto& r = rows_[static_cast<size_t>(i)];
                 int sIdx = r.srcBox.getSelectedId() - 1;
                 int dIdx = r.destBox.getSelectedId() - 1;
@@ -50,12 +50,16 @@ public:
                 auto dst = static_cast<ModDest>(std::clamp(dIdx, 0, static_cast<int>(ModDest::Count) - 1));
                 processor_.getSynthEngine().getModMatrix().setRoute(i, src, dst, depth);
                 processor_.markPatchModified();
+                if (commitUndo) {
+                    processor_.commitUndoSnapshot();
+                }
                 if (onMatrixEdited_) onMatrixEdited_();
             };
 
-            row.srcBox.onChange = updateSlot;
-            row.destBox.onChange = updateSlot;
-            row.depthSlider.onValueChange = updateSlot;
+            row.srcBox.onChange = [updateSlot]() { updateSlot(true); };
+            row.destBox.onChange = [updateSlot]() { updateSlot(true); };
+            row.depthSlider.onValueChange = [updateSlot]() { updateSlot(false); };
+            row.depthSlider.onDragEnd = [this]() { processor_.commitUndoSnapshot(); };
         }
 
         updateFromEngine();

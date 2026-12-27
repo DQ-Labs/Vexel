@@ -8,6 +8,7 @@
 #include "panels/ModRackPanel.h"
 #include "panels/AboutOverlay.h"
 #include <cmath>
+#include <map>
 
 namespace vexel {
 
@@ -26,17 +27,31 @@ public:
           modCallbacks_{
               [this](ModSource src, ModDest dst) { assignModulation(src, dst, 0.50f); },
               [this](ModDest dst, float delta)   { adjustModulationDepth(dst, delta); },
-              [this](ModDest dst)                { clearModulationForDest(dst); }
+              [this](ModDest dst)                { clearModulationForDest(dst); },
+              [this](const juce::String& pid)    { processor_.startMidiLearn(pid); },
+              [this]()                           { processor_.cancelMidiLearn(); },
+              [this](const juce::String& pid)    { processor_.clearMidiCCBindingForParam(pid); },
+              [this](const juce::String& pid, MidiCCMode mode) { processor_.setMidiCCModeForParam(pid, mode); }
           },
           oscAPanel_(proc, 0, Colors::neonCyan, modCallbacks_),
           oscBPanel_(proc, 1, Colors::neonGreen, modCallbacks_),
           fxPage_(proc, modCallbacks_),
-          matrixPage_(proc, [this]() { lastNonParamVersion_ = processor_.getNonParamStateVersion(); }),
-          modRack_(proc, modCallbacks_, [this]() { lastNonParamVersion_ = processor_.getNonParamStateVersion(); }),
+          matrixPage_(proc, [this]() {
+              lastNonParamVersion_ = processor_.getNonParamStateVersion();
+              updateDynamicMacroLabels();
+              refreshUndoRedoButtons();
+          }),
+          modRack_(proc, modCallbacks_,
+                   [this]() {
+                       lastNonParamVersion_ = processor_.getNonParamStateVersion();
+                       refreshUndoRedoButtons();
+                   },
+                   [this](ModSource src) { toggleHighlightedModSource(src); }),
           keyboardComponent_(proc.getKeyboardState(), juce::MidiKeyboardComponent::horizontalKeyboard),
           browserView_(proc),
           aboutOverlay_(proc) {
 
+        setWantsKeyboardFocus(true);
         processor_.ensureUserPresetsScanned();
 
         setupHeader();
@@ -81,12 +96,36 @@ public:
         selectHeaderTab(0);
         initViewsFromParameters();
         refreshMissingWavetableBanner();
+        updateDynamicMacroLabels();
+        refreshUndoRedoButtons();
         lastNonParamVersion_ = processor_.getNonParamStateVersion();
     }
 
-    ~ContentComponent() override = default;
+    ~ContentComponent() override {
+        releaseAllQwertyNotes();
+    }
+
+    void setHighlightedModSource(ModSource src) {
+        highlightedModSource_ = src;
+        updateModSourceBadgeHighlights();
+    }
+
+    ModSource getHighlightedModSource() const noexcept {
+        return highlightedModSource_;
+    }
+
+    juce::String getMacroDisplayLabel(int macroIndex) const {
+        const LabeledKnob* macros[4] = { &macro1_, &macro2_, &macro3_, &macro4_ };
+        if (macroIndex >= 0 && macroIndex < 4) {
+            return macros[macroIndex]->label.getText();
+        }
+        return {};
+    }
 
     void updateTelemetry(const VisualSnapshot& snap) {
+        // Flush pending audio-thread MIDI Learn / CC / Program Change updates safely on message thread
+        processor_.flushPendingMidiUpdates();
+
         // Safely poll lock-free state version on message thread (eliminates dangling callback UAF)
         uint64_t currentVersion = processor_.getNonParamStateVersion();
         if (currentVersion != lastNonParamVersion_) {
@@ -95,12 +134,18 @@ public:
             initViewsFromParameters();
             modRack_.syncActiveLfoNodesFromEngine();
             refreshMissingWavetableBanner();
+            updateDynamicMacroLabels();
+            refreshMidiButtonState();
         }
+        refreshUndoRedoButtons();
 
         const auto& matrix = processor_.getSynthEngine().getModMatrix();
-        oscAPanel_.updateTelemetry(snap.oscA_modPos, matrix, snap);
-        oscBPanel_.updateTelemetry(snap.oscB_modPos, matrix, snap);
-        fxPage_.updateModRings(matrix, snap);
+        const juce::String learnParamId = processor_.getMidiLearnParamId();
+        const auto midiBindings = processor_.getMidiCCBindings();
+
+        oscAPanel_.updateTelemetry(snap.oscA_modPos, matrix, snap, learnParamId, midiBindings, highlightedModSource_);
+        oscBPanel_.updateTelemetry(snap.oscB_modPos, matrix, snap, learnParamId, midiBindings, highlightedModSource_);
+        fxPage_.updateModRings(matrix, snap, learnParamId, midiBindings, highlightedModSource_);
 
         filterCurveView_.setModulatedParameters(snap.filter_modCutoff, snap.filter_modRes);
         double sr = processor_.getSampleRate();
@@ -119,10 +164,10 @@ public:
         bool rN   = apvts.getRawParameterValue(ID::filter_route_noise.getParamID())->load() > 0.5f;
         filterCurveView_.setRoutingStates(rSub, rA, rB, rN);
 
-        modRack_.updateTelemetry(snap);
+        modRack_.updateTelemetry(snap, learnParamId, midiBindings, matrix, highlightedModSource_);
 
         miniScope_.updateSamples(snap.scopeSamples);
-        voicesLabel_.setText("Voices: " + juce::String(snap.activeVoiceCount) + " / 16", juce::dontSendNotification);
+        voicesLabel_.setText(juce::String(snap.activeVoiceCount) + " / 16", juce::dontSendNotification);
 
         auto updateSliderMod = [&](VexelSlider& s, ModDest dst) {
             s.setModulation(matrix.getModulationRange(dst), snap.liveModOffsets[static_cast<size_t>(dst)]);
@@ -132,6 +177,18 @@ public:
         updateSliderMod(filterDrive_.slider,  ModDest::Filter_Drive);
         updateSliderMod(subLevel_.slider,     ModDest::Sub_Level);
         updateSliderMod(noiseLevel_.slider,   ModDest::Noise_Level);
+
+        VexelSlider* directSliders[] = {
+            &masterVolSlider_,
+            &subOct_.slider, &subPan_.slider, &subLevel_.slider,
+            &noisePan_.slider, &noiseLevel_.slider,
+            &filterCutoff_.slider, &filterRes_.slider, &filterDrive_.slider, &filterKeytrack_.slider,
+            &macro1_.slider, &macro2_.slider, &macro3_.slider, &macro4_.slider,
+            &voicingPoly_.slider, &voicingPbRange_.slider, &glide_.slider
+        };
+        for (auto* s : directSliders) {
+            syncSliderMidiAndHighlight(*s, learnParamId, midiBindings, matrix, highlightedModSource_);
+        }
     }
 
     void updateScaleBox(float scale) {
@@ -245,6 +302,92 @@ public:
         g.fillAll(Colors::bgChassis);
     }
 
+    void focusLost(FocusChangeType) override {
+        releaseAllQwertyNotes();
+    }
+
+    bool keyPressed(const juce::KeyPress& key) override {
+        if (dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent()) != nullptr) {
+            return false;
+        }
+
+        const auto mods = key.getModifiers();
+        const int code = key.getKeyCode();
+
+        // Undo / Redo shortcuts
+        if (mods.isCommandDown() && !mods.isAltDown()) {
+            if (code == 'Z' || code == 'z') {
+                if (mods.isShiftDown()) performRedo();
+                else                    performUndo();
+                return true;
+            }
+            if (code == 'Y' || code == 'y') {
+                performRedo();
+                return true;
+            }
+            return false;
+        }
+        if (mods.isAltDown()) {
+            return false;
+        }
+
+        // Escape cancels MIDI learn, clears source highlight, closes About, or triggers Panic
+        if (key == juce::KeyPress::escapeKey) {
+            if (processor_.getMidiLearnParamId().isNotEmpty()) {
+                processor_.cancelMidiLearn();
+                refreshMidiButtonState();
+            } else if (highlightedModSource_ != ModSource::None) {
+                setHighlightedModSource(ModSource::None);
+            } else if (aboutOverlay_.isVisible()) {
+                setAboutVisible(false);
+            } else {
+                triggerPanicFromUi();
+            }
+            return true;
+        }
+
+        // QWERTY Octave Shift (Z = down, X = up)
+        if (code == 'Z' || code == 'z') {
+            releaseAllQwertyNotes();
+            qwertyOctave_ = std::max(1, qwertyOctave_ - 1);
+            keyboardComponent_.setKeyPressBaseOctave(qwertyOctave_);
+            return true;
+        }
+        if (code == 'X' || code == 'x') {
+            releaseAllQwertyNotes();
+            qwertyOctave_ = std::min(6, qwertyOctave_ + 1);
+            keyboardComponent_.setKeyPressBaseOctave(qwertyOctave_);
+            return true;
+        }
+
+        // QWERTY Piano Note Entry
+        int semitone = mapKeyCodeToSemitone(code);
+        if (semitone >= 0) {
+            if (heldQwertyNotes_.find(code) == heldQwertyNotes_.end()) {
+                int midiNote = std::clamp(qwertyOctave_ * 12 + semitone, 0, 127);
+                heldQwertyNotes_[code] = midiNote;
+                processor_.getKeyboardState().noteOn(1, midiNote, 0.85f);
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    bool keyStateChanged(bool /*isKeyDown*/) override {
+        bool handled = false;
+        for (auto it = heldQwertyNotes_.begin(); it != heldQwertyNotes_.end();) {
+            if (!juce::KeyPress::isKeyCurrentlyDown(it->first)) {
+                processor_.getKeyboardState().noteOff(1, it->second, 0.0f);
+                it = heldQwertyNotes_.erase(it);
+                handled = true;
+            } else {
+                ++it;
+            }
+        }
+        return handled;
+    }
+
     void refreshPresetBox() {
         presetBox_.clear(juce::dontSendNotification);
         auto presets = processor_.getPresets();
@@ -295,6 +438,9 @@ public:
         modRack_.updateLfoSyncVisualState();
         updateScaleBox(parent_.getCurrentScale());
         refreshPresetBox();
+        updateDynamicMacroLabels();
+        refreshMidiButtonState();
+        refreshUndoRedoButtons();
     }
 
     void selectModTab(int modTabIndex) { modRack_.selectTab(modTabIndex); }
@@ -364,9 +510,12 @@ private:
             if (!r.active) {
                 matrix.setRoute(i, src, dst, defaultDepth);
                 processor_.markPatchModified();
+                processor_.commitUndoSnapshot();
                 lastNonParamVersion_ = processor_.getNonParamStateVersion();
                 refreshPresetBox();
                 matrixPage_.updateFromEngine();
+                updateDynamicMacroLabels();
+                refreshUndoRedoButtons();
                 return;
             }
         }
@@ -380,9 +529,11 @@ private:
                 float newDepth = std::clamp(r.depth + delta, -1.0f, 1.0f);
                 matrix.setRoute(i, r.source, r.dest, newDepth);
                 processor_.markPatchModified();
+                processor_.commitUndoSnapshot();
                 lastNonParamVersion_ = processor_.getNonParamStateVersion();
                 refreshPresetBox();
                 matrixPage_.updateFromEngine();
+                refreshUndoRedoButtons();
                 return;
             }
         }
@@ -401,9 +552,12 @@ private:
         }
         matrix.setRoutes(batch);
         processor_.markPatchModified();
+        processor_.commitUndoSnapshot();
         lastNonParamVersion_ = processor_.getNonParamStateVersion();
         refreshPresetBox();
         matrixPage_.updateFromEngine();
+        updateDynamicMacroLabels();
+        refreshUndoRedoButtons();
     }
 
     void requestPresetLoad(int targetIdx) {
@@ -450,18 +604,257 @@ private:
         }
     }
 
-    void updateMacroTooltips(const juce::String& notes) {
-        auto parts = juce::StringArray::fromTokens(notes, ",", "");
+    static int mapKeyCodeToSemitone(int keyCode) noexcept {
+        switch (keyCode) {
+            case 'A': case 'a': return 0;  // C
+            case 'W': case 'w': return 1;  // C#
+            case 'S': case 's': return 2;  // D
+            case 'E': case 'e': return 3;  // D#
+            case 'D': case 'd': return 4;  // E
+            case 'F': case 'f': return 5;  // F
+            case 'T': case 't': return 6;  // F#
+            case 'G': case 'g': return 7;  // G
+            case 'Y': case 'y': return 8;  // G#
+            case 'H': case 'h': return 9;  // A
+            case 'U': case 'u': return 10; // A#
+            case 'J': case 'j': return 11; // B
+            case 'K': case 'k': return 12; // C+1
+            case 'O': case 'o': return 13; // C#+1
+            case 'L': case 'l': return 14; // D+1
+            case 'P': case 'p': return 15; // D#+1
+            case ';':           return 16; // E+1
+            case '\'':          return 17; // F+1
+            default:            return -1;
+        }
+    }
+
+    void releaseAllQwertyNotes() {
+        for (const auto& [code, midiNote] : heldQwertyNotes_) {
+            processor_.getKeyboardState().noteOff(1, midiNote, 0.0f);
+        }
+        heldQwertyNotes_.clear();
+    }
+
+    void triggerPanicFromUi() {
+        releaseAllQwertyNotes();
+        processor_.triggerPanic();
+    }
+
+    void performUndo() {
+        if (processor_.undo()) {
+            initViewsFromParameters();
+            matrixPage_.updateFromEngine();
+            modRack_.syncActiveLfoNodesFromEngine();
+            lastNonParamVersion_ = processor_.getNonParamStateVersion();
+        }
+    }
+
+    void performRedo() {
+        if (processor_.redo()) {
+            initViewsFromParameters();
+            matrixPage_.updateFromEngine();
+            modRack_.syncActiveLfoNodesFromEngine();
+            lastNonParamVersion_ = processor_.getNonParamStateVersion();
+        }
+    }
+
+    void refreshUndoRedoButtons() {
+        const bool canU = processor_.canUndo();
+        const bool canR = processor_.canRedo();
+        if (undoBtn_.isEnabled() != canU) {
+            undoBtn_.setEnabled(canU);
+            undoBtn_.setAlpha(canU ? 1.0f : 0.42f);
+        }
+        if (redoBtn_.isEnabled() != canR) {
+            redoBtn_.setEnabled(canR);
+            redoBtn_.setAlpha(canR ? 1.0f : 0.42f);
+        }
+    }
+
+    void refreshMidiButtonState() {
+        bool learning = processor_.getMidiLearnParamId().isNotEmpty();
+        midiBtn_.setColour(juce::TextButton::buttonColourId, learning ? Colors::neonOrange : Colors::panelBg);
+        midiBtn_.setColour(juce::TextButton::textColourOffId, learning ? Colors::bgChassis : Colors::textSecondary);
+        midiBtn_.setTooltip("MIDI CC Map: " + processor_.getActiveMidiMapProfileName()
+            + " (" + juce::String(processor_.getMidiCCBindings().size()) + " bindings)");
+    }
+
+    void toggleHighlightedModSource(ModSource src) {
+        if (highlightedModSource_ == src) {
+            setHighlightedModSource(ModSource::None);
+        } else {
+            setHighlightedModSource(src);
+        }
+    }
+
+    void updateModSourceBadgeHighlights() {
+        modRack_.setHighlightedModSource(highlightedModSource_);
+        for (auto* mb : macroDragBtns_) {
+            mb->setHighlightActive(highlightedModSource_ != ModSource::None && mb->getModSource() == highlightedModSource_);
+        }
+    }
+
+    void updateDynamicMacroLabels() {
+        const auto allRoutes = processor_.getSynthEngine().getModMatrix().getAllRoutes();
+        const auto& destNames = getModDestNames();
         LabeledKnob* macros[4] = { &macro1_, &macro2_, &macro3_, &macro4_ };
-        for (int i = 0; i < 4; ++i) {
-            juce::String tip = (i < parts.size() && parts[i].trim().isNotEmpty())
-                ? parts[i].trim()
-                : ("Macro " + juce::String(i + 1) + " - drag M" + juce::String(i + 1) + " onto any knob");
-            macros[i]->slider.setTooltip(tip);
-            if (i < macroDragBtns_.size()) {
-                macroDragBtns_[i]->setTooltip("Drag onto a knob to assign " + tip);
+        const ModSource macroSources[4] = { ModSource::Macro1, ModSource::Macro2, ModSource::Macro3, ModSource::Macro4 };
+
+        for (int m = 0; m < 4; ++m) {
+            std::vector<ModDest> uniqueDests;
+            for (const auto& r : allRoutes.routes) {
+                if (r.active && r.source == macroSources[m] && r.dest != ModDest::None) {
+                    if (std::find(uniqueDests.begin(), uniqueDests.end(), r.dest) == uniqueDests.end()) {
+                        uniqueDests.push_back(r.dest);
+                    }
+                }
+            }
+
+            juce::String shortLbl = "M" + juce::String(m + 1);
+            juce::String tip;
+            if (uniqueDests.size() == 1) {
+                shortLbl = getShortModDestLabel(uniqueDests[0]);
+                tip = "M" + juce::String(m + 1) + ": " + destNames[static_cast<size_t>(uniqueDests[0])];
+            } else if (uniqueDests.size() > 1) {
+                shortLbl = "MULTI";
+                juce::StringArray names;
+                for (auto d : uniqueDests) {
+                    names.add(destNames[static_cast<size_t>(d)]);
+                }
+                tip = "M" + juce::String(m + 1) + " (Multi): " + names.joinIntoString(", ");
+            } else {
+                tip = (m < cachedMacroNotes_.size() && cachedMacroNotes_[m].trim().isNotEmpty())
+                    ? cachedMacroNotes_[m].trim()
+                    : ("Macro " + juce::String(m + 1) + " - drag M" + juce::String(m + 1) + " onto any knob");
+            }
+
+            macros[m]->label.setText(shortLbl, juce::dontSendNotification);
+            macros[m]->slider.setTooltip(tip);
+            if (m < macroDragBtns_.size()) {
+                macroDragBtns_[m]->setTooltip("Click to highlight targets | Drag onto any knob (" + tip + ")");
             }
         }
+    }
+
+    void showMidiMenu() {
+        juce::PopupMenu menu;
+        const auto curProfile = processor_.getActiveMidiMapProfile();
+        const bool learning = processor_.getMidiLearnParamId().isNotEmpty();
+
+        if (learning) {
+            menu.addItem(1, "Cancel MIDI Learn (" + processor_.getMidiLearnParamId() + ")");
+            menu.addSeparator();
+        }
+
+        menu.addSectionHeader("Controller Profiles");
+        menu.addItem(10, "Factory Default (GM / Synth CCs)", true, curProfile == MidiMapProfile::FactoryDefault);
+        menu.addItem(11, "Akai MPK Mini Mk3 (CC 70-77 Absolute)", true, curProfile == MidiMapProfile::MpkMiniMk3Absolute);
+        menu.addItem(12, "Akai MPK Mini Mk3 (CC 70-77 Relative)", true, curProfile == MidiMapProfile::MpkMiniMk3Relative);
+        menu.addItem(13, "Akai MPK Mini Mk3 (Prog 1 CC 1-8)", true, curProfile == MidiMapProfile::MpkMiniMk3Prog1CC1To8);
+        menu.addItem(14, "PreSonus ATOM (CC 14-17 Macros 1-4)", true, curProfile == MidiMapProfile::PreSonusAtom);
+        menu.addItem(15, "MPK Mini Mk3 + PreSonus ATOM", true, curProfile == MidiMapProfile::MpkMiniAndAtom);
+        menu.addSeparator();
+
+        menu.addItem(20, "Save MIDI Map (.vexelmidimap)...");
+        menu.addItem(21, "Load MIDI Map (.vexelmidimap)...");
+        menu.addItem(22, "Clear All CC Mappings");
+        menu.addSeparator();
+
+        menu.addItem(30, "MIDI Program Change Switches Presets", true, processor_.isProgramChangeEnabled());
+
+        juce::Component::SafePointer<ContentComponent> safeThis(this);
+        menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&midiBtn_), [safeThis](int res) {
+            if (safeThis == nullptr) return;
+            switch (res) {
+                case 1:  safeThis->processor_.cancelMidiLearn(); break;
+                case 10: safeThis->processor_.loadMidiMapProfile(MidiMapProfile::FactoryDefault, true); break;
+                case 11: safeThis->processor_.loadMidiMapProfile(MidiMapProfile::MpkMiniMk3Absolute, true); break;
+                case 12: safeThis->processor_.loadMidiMapProfile(MidiMapProfile::MpkMiniMk3Relative, true); break;
+                case 13: safeThis->processor_.loadMidiMapProfile(MidiMapProfile::MpkMiniMk3Prog1CC1To8, true); break;
+                case 14: safeThis->processor_.loadMidiMapProfile(MidiMapProfile::PreSonusAtom, true); break;
+                case 15: safeThis->processor_.loadMidiMapProfile(MidiMapProfile::MpkMiniAndAtom, true); break;
+                case 20: {
+                    auto defDir = safeThis->processor_.getDefaultMidiMapFile().getParentDirectory();
+                    if (!defDir.exists()) defDir.createDirectory();
+                    safeThis->fileChooser_ = std::make_unique<juce::FileChooser>(
+                        "Save Vexel MIDI Map",
+                        defDir.getChildFile("custom.vexelmidimap"),
+                        "*.vexelmidimap"
+                    );
+                    safeThis->fileChooser_->launchAsync(
+                        juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+                        [safeThis](const juce::FileChooser& fc) {
+                            if (safeThis == nullptr) return;
+                            auto f = fc.getResult();
+                            if (f != juce::File()) {
+                                if (!f.hasFileExtension(".vexelmidimap")) f = f.withFileExtension(".vexelmidimap");
+                                safeThis->processor_.saveMidiMapToFile(f);
+                            }
+                        }
+                    );
+                    break;
+                }
+                case 21: {
+                    auto defDir = safeThis->processor_.getDefaultMidiMapFile().getParentDirectory();
+                    safeThis->fileChooser_ = std::make_unique<juce::FileChooser>(
+                        "Load Vexel MIDI Map",
+                        defDir,
+                        "*.vexelmidimap"
+                    );
+                    safeThis->fileChooser_->launchAsync(
+                        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                        [safeThis](const juce::FileChooser& fc) {
+                            if (safeThis == nullptr) return;
+                            auto f = fc.getResult();
+                            if (f.existsAsFile()) {
+                                safeThis->processor_.loadMidiMapFromFile(f, true);
+                                safeThis->refreshMidiButtonState();
+                            }
+                        }
+                    );
+                    break;
+                }
+                case 22: safeThis->processor_.clearAllMidiCCBindings(true); break;
+                case 30: safeThis->processor_.setProgramChangeEnabled(!safeThis->processor_.isProgramChangeEnabled(), true); break;
+                default: break;
+            }
+            safeThis->refreshMidiButtonState();
+        });
+    }
+
+    void triggerWavOneShotExport(int midiNote = 60, double holdSeconds = 1.0) {
+        juce::String presetName = "VexelPatch";
+        int activeIdx = processor_.getActivePresetIndex();
+        auto presets = processor_.getPresets();
+        if (activeIdx >= 0 && activeIdx < static_cast<int>(presets.size())) {
+            presetName = juce::File::createLegalFileName(presets[static_cast<size_t>(activeIdx)].name);
+        }
+        juce::String noteName = juce::MidiMessage::getMidiNoteName(midiNote, true, true, 4);
+        auto defaultFile = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+            .getChildFile(presetName + "_" + noteName + ".wav");
+
+        juce::Component::SafePointer<ContentComponent> safeThis(this);
+        fileChooser_ = std::make_unique<juce::FileChooser>(
+            "Export 24-bit Stereo One-Shot WAV (" + noteName + ")",
+            defaultFile,
+            "*.wav"
+        );
+        fileChooser_->launchAsync(
+            juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::warnAboutOverwriting,
+            [safeThis, midiNote, holdSeconds](const juce::FileChooser& fc) {
+                if (safeThis == nullptr) return;
+                auto f = fc.getResult();
+                if (f != juce::File()) {
+                    if (!f.hasFileExtension(".wav")) f = f.withFileExtension(".wav");
+                    safeThis->processor_.exportOneShotToWav(f, midiNote, 0.85f, holdSeconds, 6.0);
+                }
+            }
+        );
+    }
+
+    void updateMacroTooltips(const juce::String& notes) {
+        cachedMacroNotes_ = juce::StringArray::fromTokens(notes, ",", "");
+        updateDynamicMacroLabels();
     }
 
     void setupHeader() {
@@ -470,7 +863,7 @@ private:
 
         logoLabel_.setText(identity::kHeaderBrand, juce::dontSendNotification);
         logoLabel_.setTooltip(juce::String(identity::kAppName) + " v" + identity::kVersion + " - " + identity::kCompanyName);
-        logoLabel_.setFont(juce::FontOptions(14.5f, juce::Font::bold));
+        logoLabel_.setFont(juce::FontOptions(13.0f, juce::Font::bold));
         logoLabel_.setColour(juce::Label::textColourId, Colors::textPrimary);
         headerBar_.addAndMakeVisible(logoLabel_);
 
@@ -490,6 +883,40 @@ private:
         aboutBtn_.setColour(juce::TextButton::textColourOffId, Colors::textSecondary);
         aboutBtn_.onClick = [this]() { setAboutVisible(!aboutOverlay_.isVisible()); };
         headerBar_.addAndMakeVisible(aboutBtn_);
+
+        midiBtn_.setButtonText("MIDI");
+        midiBtn_.setColour(juce::TextButton::buttonColourId, Colors::panelBg);
+        midiBtn_.setColour(juce::TextButton::textColourOffId, Colors::textSecondary);
+        midiBtn_.onClick = [this]() { showMidiMenu(); };
+        headerBar_.addAndMakeVisible(midiBtn_);
+
+        wavExportBtn_.setButtonText("WAV");
+        wavExportBtn_.setTooltip("Render a 24-bit stereo C4 one-shot note to WAV (with full release & FX tail)");
+        wavExportBtn_.setColour(juce::TextButton::buttonColourId, Colors::panelBg);
+        wavExportBtn_.setColour(juce::TextButton::textColourOffId, Colors::neonGreen);
+        wavExportBtn_.onClick = [this]() { triggerWavOneShotExport(60, 1.0); };
+        headerBar_.addAndMakeVisible(wavExportBtn_);
+
+        undoBtn_.setButtonText("UNDO");
+        undoBtn_.setTooltip("Undo (Ctrl+Z)");
+        undoBtn_.setColour(juce::TextButton::buttonColourId, Colors::panelBg);
+        undoBtn_.setColour(juce::TextButton::textColourOffId, Colors::textPrimary);
+        undoBtn_.onClick = [this]() { performUndo(); };
+        headerBar_.addAndMakeVisible(undoBtn_);
+
+        redoBtn_.setButtonText("REDO");
+        redoBtn_.setTooltip("Redo (Ctrl+Shift+Z)");
+        redoBtn_.setColour(juce::TextButton::buttonColourId, Colors::panelBg);
+        redoBtn_.setColour(juce::TextButton::textColourOffId, Colors::textPrimary);
+        redoBtn_.onClick = [this]() { performRedo(); };
+        headerBar_.addAndMakeVisible(redoBtn_);
+
+        panicBtn_.setButtonText("!");
+        panicBtn_.setTooltip("Panic: All Sound Off & Clear FX Tails (Esc)");
+        panicBtn_.setColour(juce::TextButton::buttonColourId, Colors::panelHeader);
+        panicBtn_.setColour(juce::TextButton::textColourOffId, Colors::neonOrange);
+        panicBtn_.onClick = [this]() { triggerPanicFromUi(); };
+        headerBar_.addAndMakeVisible(panicBtn_);
 
         presetPrevBtn_.setButtonText("<");
         presetPrevBtn_.onClick = [this]() {
@@ -542,20 +969,27 @@ private:
         };
         headerBar_.addAndMakeVisible(scaleBox_);
 
-        voicesLabel_.setText("Voices: 0 / 16", juce::dontSendNotification);
-        voicesLabel_.setFont(juce::FontOptions(11.0f, juce::Font::plain));
+        voicesLabel_.setText("0 / 16", juce::dontSendNotification);
+        voicesLabel_.setTooltip("Active Voices (out of 16)");
+        voicesLabel_.setFont(juce::FontOptions(10.5f, juce::Font::plain));
+        voicesLabel_.setJustificationType(juce::Justification::centred);
         voicesLabel_.setColour(juce::Label::textColourId, Colors::textSecondary);
         headerBar_.addAndMakeVisible(voicesLabel_);
 
         masterLabel_.setText("MASTER", juce::dontSendNotification);
-        masterLabel_.setFont(juce::FontOptions(9.5f, juce::Font::bold));
+        masterLabel_.setFont(juce::FontOptions(9.0f, juce::Font::bold));
         masterLabel_.setJustificationType(juce::Justification::centredRight);
         masterLabel_.setColour(juce::Label::textColourId, Colors::textSecondary);
         headerBar_.addAndMakeVisible(masterLabel_);
 
         masterVolSlider_.setRange(-36.0f, 12.0f, 0.1f);
         masterVolSlider_.setAccentColour(Colors::neonCyan);
-        masterVolSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 44, 16);
+        masterVolSlider_.setParamId(ID::master_vol.getParamID());
+        masterVolSlider_.onMidiLearnRequested = modCallbacks_.onMidiLearn;
+        masterVolSlider_.onMidiLearnCancelled = modCallbacks_.onMidiLearnCancel;
+        masterVolSlider_.onMidiCCCleared = modCallbacks_.onMidiClear;
+        masterVolSlider_.onMidiCCModeChanged = modCallbacks_.onMidiModeChange;
+        masterVolSlider_.setTextBoxStyle(juce::Slider::TextBoxRight, false, 42, 16);
         masterVolSlider_.setTextValueSuffix(" dB");
         masterVolAttach_ = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(
             processor_.getAPVTS(), ID::master_vol.getParamID(), masterVolSlider_
@@ -565,32 +999,42 @@ private:
 
     void layoutHeaderBar() {
         auto r = headerBar_.getLocalBounds().reduced(10, 0);
-        logoLabel_.setBounds(r.removeFromLeft(166).withSizeKeepingCentre(166, 26));
-        r.removeFromLeft(6);
+        logoLabel_.setBounds(r.removeFromLeft(130).withSizeKeepingCentre(130, 26));
+        r.removeFromLeft(4);
 
-        const int tabWidths[4] = { 58, 46, 62, 70 };
+        const int tabWidths[4] = { 50, 32, 52, 62 };
         for (int i = 0; i < tabs_.size(); ++i) {
             int w = tabWidths[i];
             tabs_[i]->setBounds(r.removeFromLeft(w).withSizeKeepingCentre(w, 24));
-            r.removeFromLeft(5);
+            r.removeFromLeft(3);
         }
-        aboutBtn_.setBounds(r.removeFromLeft(52).withSizeKeepingCentre(52, 24));
-        r.removeFromLeft(6);
+        aboutBtn_.setBounds(r.removeFromLeft(48).withSizeKeepingCentre(48, 24));
+        r.removeFromLeft(3);
+        midiBtn_.setBounds(r.removeFromLeft(40).withSizeKeepingCentre(40, 24));
+        r.removeFromLeft(3);
+        wavExportBtn_.setBounds(r.removeFromLeft(38).withSizeKeepingCentre(38, 24));
+        r.removeFromLeft(3);
+        undoBtn_.setBounds(r.removeFromLeft(42).withSizeKeepingCentre(42, 24));
+        r.removeFromLeft(2);
+        redoBtn_.setBounds(r.removeFromLeft(42).withSizeKeepingCentre(42, 24));
+        r.removeFromLeft(4);
 
-        // Right-aligned telemetry + snug MASTER knob & readout
-        masterVolSlider_.setBounds(r.removeFromRight(92).withSizeKeepingCentre(92, 34));
+        // Right-aligned telemetry + Panic + snug MASTER knob & readout
+        masterVolSlider_.setBounds(r.removeFromRight(82).withSizeKeepingCentre(82, 34));
         r.removeFromRight(2);
-        masterLabel_.setBounds(r.removeFromRight(48).withSizeKeepingCentre(48, 20));
-        r.removeFromRight(8);
-        voicesLabel_.setBounds(r.removeFromRight(82).withSizeKeepingCentre(82, 24));
+        masterLabel_.setBounds(r.removeFromRight(42).withSizeKeepingCentre(42, 20));
+        r.removeFromRight(4);
+        panicBtn_.setBounds(r.removeFromRight(24).withSizeKeepingCentre(24, 24));
+        r.removeFromRight(4);
+        voicesLabel_.setBounds(r.removeFromRight(44).withSizeKeepingCentre(44, 24));
+        r.removeFromRight(4);
+        scaleBox_.setBounds(r.removeFromRight(64).withSizeKeepingCentre(64, 24));
+        r.removeFromRight(4);
+        miniScope_.setBounds(r.removeFromRight(56).withSizeKeepingCentre(56, 24));
         r.removeFromRight(6);
-        scaleBox_.setBounds(r.removeFromRight(62).withSizeKeepingCentre(62, 24));
-        r.removeFromRight(6);
-        miniScope_.setBounds(r.removeFromRight(70).withSizeKeepingCentre(70, 24));
-        r.removeFromRight(8);
 
         // Centered Preset selector
-        auto presetGroup = r.withSizeKeepingCentre(std::min(r.getWidth(), 202), 24);
+        auto presetGroup = r.withSizeKeepingCentre(std::min(r.getWidth(), 196), 24);
         presetPrevBtn_.setBounds(presetGroup.removeFromLeft(22));
         presetGroup.removeFromLeft(2);
         presetNextBtn_.setBounds(presetGroup.removeFromRight(22));
@@ -760,6 +1204,7 @@ private:
             auto* dragBtn = macroDragBtns_.add(new ModSourceButton(macroDragNames[m], macroSources[m]));
             dragBtn->setColour(juce::TextButton::buttonColourId, Colors::panelHeader);
             dragBtn->setColour(juce::TextButton::textColourOffId, Colors::neonCyan);
+            dragBtn->onSourceClicked = [this](ModSource src) { toggleHighlightedModSource(src); };
             macrosPanel_.addAndMakeVisible(dragBtn);
         }
     }
@@ -825,6 +1270,8 @@ private:
 
         keyboardComponent_.setKeyWidth(18.0f);
         keyboardComponent_.setBlackNoteLengthProportion(0.65f);
+        keyboardComponent_.setWantsKeyboardFocus(false);
+        keyboardComponent_.setKeyPressBaseOctave(qwertyOctave_);
         addAndMakeVisible(keyboardComponent_);
     }
 
@@ -854,6 +1301,11 @@ private:
     juce::Label logoLabel_;
     juce::OwnedArray<juce::TextButton> tabs_;
     juce::TextButton aboutBtn_;
+    juce::TextButton midiBtn_;
+    juce::TextButton wavExportBtn_;
+    juce::TextButton undoBtn_;
+    juce::TextButton redoBtn_;
+    juce::TextButton panicBtn_;
     int activeHeaderTab_ = 0;
     juce::TextButton presetPrevBtn_, presetNextBtn_;
     juce::ComboBox presetBox_;
@@ -891,7 +1343,7 @@ private:
     // Macros
     PanelComponent macrosPanel_;
     LabeledKnob macro1_, macro2_, macro3_, macro4_;
-    juce::OwnedArray<juce::TextButton> macroDragBtns_;
+    juce::OwnedArray<ModSourceButton> macroDragBtns_;
 
     // Voicing
     PanelComponent voicingPanel_;
@@ -910,6 +1362,11 @@ private:
     juce::TooltipWindow tooltipWindow_{ this, 450 };
 
     uint64_t lastNonParamVersion_ = 0;
+    ModSource highlightedModSource_ = ModSource::None;
+    juce::StringArray cachedMacroNotes_;
+    int qwertyOctave_ = 3;
+    std::map<int, int> heldQwertyNotes_;
+    std::unique_ptr<juce::FileChooser> fileChooser_;
 };
 
 // ==============================================================================
@@ -969,6 +1426,20 @@ void PluginEditor::setAboutVisible(bool visible) {
 
 void PluginEditor::pumpTelemetryOnce() {
     timerCallback();
+}
+
+void PluginEditor::setHighlightedModSource(ModSource src) {
+    if (content_ != nullptr) {
+        content_->setHighlightedModSource(src);
+    }
+}
+
+ModSource PluginEditor::getHighlightedModSource() const noexcept {
+    return (content_ != nullptr) ? content_->getHighlightedModSource() : ModSource::None;
+}
+
+juce::String PluginEditor::getMacroDisplayLabel(int macroIndex) const {
+    return (content_ != nullptr) ? content_->getMacroDisplayLabel(macroIndex) : juce::String{};
 }
 
 void PluginEditor::applyGuiScale(float newScale) {

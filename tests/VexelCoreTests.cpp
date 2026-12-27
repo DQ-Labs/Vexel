@@ -79,6 +79,7 @@ int main(int argc, char* argv[]) {
     testSandbox.createDirectory();
     juce::File tempPresetsDir = testSandbox.getChildFile("Presets");
     juce::File tempSettingsFile = testSandbox.getChildFile("Vexel.settings");
+    juce::File tempMidiMapFile = testSandbox.getChildFile("default.vexelmidimap");
 
     auto cleanupSandbox = [&]() { testSandbox.deleteRecursively(); };
     struct SandboxGuard {
@@ -106,6 +107,7 @@ int main(int argc, char* argv[]) {
     TEST_ASSERT(processor->getName() == vexel::identity::kAppName, "Processor name mismatch");
     processor->setUserPresetsDirectoryOverride(tempPresetsDir);
     processor->setSettingsFileOverride(tempSettingsFile);
+    processor->setMidiMapFileOverride(tempMidiMapFile);
 
     auto& apvts = processor->getAPVTS();
     TEST_ASSERT(apvts.getParameter(vexel::ID::oscA_enable.getParamID()) != nullptr, "Missing oscA_enable");
@@ -143,6 +145,7 @@ int main(int argc, char* argv[]) {
         auto secondProcessor = std::make_unique<vexel::VexelAudioProcessor>();
         secondProcessor->setUserPresetsDirectoryOverride(tempPresetsDir);
         secondProcessor->setSettingsFileOverride(tempSettingsFile);
+        secondProcessor->setMidiMapFileOverride(tempMidiMapFile);
         const float* ptr1 = wtBank.getMipFrame(0, 0, 0);
         const float* ptr2 = secondProcessor->getSynthEngine().getWavetableBank().getMipFrame(0, 0, 0);
         TEST_ASSERT(ptr1 == ptr2, "Factory wavetables must share a single immutable SharedResourcePointer memory bank");
@@ -723,6 +726,7 @@ int main(int argc, char* argv[]) {
         auto thirdProcessor = std::make_unique<vexel::VexelAudioProcessor>();
         thirdProcessor->setUserPresetsDirectoryOverride(tempPresetsDir);
         thirdProcessor->setSettingsFileOverride(tempSettingsFile);
+        thirdProcessor->setMidiMapFileOverride(tempMidiMapFile);
         TEST_ASSERT(std::abs(thirdProcessor->getGuiScale() - 1.25f) < 0.01f, "Global GUI scale failed to persist");
         processor->setGuiScale(1.0f, true);
     }
@@ -805,7 +809,7 @@ int main(int argc, char* argv[]) {
         };
         TEST_ASSERT(renderSubEnergy(false) > renderSubEnergy(true) * 3.0f, "Sub filter routing bypass failed");
 
-        for (int pi = 0; pi < processor->getNumPrograms(); ++pi) {
+        for (int pi = 0; pi < processor->getFactoryPresetCount(); ++pi) {
             processor->loadPresetByIndex(pi);
             auto allRoutes = processor->getSynthEngine().getModMatrix().getAllRoutes();
             bool hasM[4] = { false, false, false, false };
@@ -821,8 +825,478 @@ int main(int argc, char* argv[]) {
     }
     std::cout << "  -> PASS: Filter routing and 14-preset audit verified." << std::endl;
 
+    // -------------------------------------------------------------------------
+    // [14/18] Phase 1: MIDI CC Mapping (Absolute, Relative 2's Comp & Offset Binary),
+    //                  MPK Mini Mk3 Profiles, .vexelmidimap Round-Trip & 0 Allocs
+    // -------------------------------------------------------------------------
+    std::cout << "\n[14/18] Testing MIDI CC absolute/relative modes, MPK Mini Mk3 profiles & 0 allocs..." << std::endl;
+    {
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer m;
+
+        // Factory Default profile maps CC 74 -> filter_cutoff (Absolute)
+        processor->loadMidiMapProfile(vexel::MidiMapProfile::FactoryDefault, true);
+        processor->loadPresetByIndex(0);
+        m.clear();
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 74, 127), 0);
+        size_t ccAllocs = 0;
+        {
+            ScopedAudioAllocCheck allocCheck;
+            processor->processBlock(buf, m);
+            ccAllocs = allocCheck.count();
+        }
+        TEST_ASSERT(ccAllocs == 0, "Absolute MIDI CC processing allocated on audio thread");
+        float cutoffImm = apvts.getRawParameterValue(vexel::ID::filter_cutoff.getParamID())->load();
+        TEST_ASSERT(cutoffImm > 19000.0f, "Absolute CC 74 = 127 must immediately drive filter cutoff near 20 kHz");
+        processor->flushPendingMidiUpdates();
+        TEST_ASSERT(apvts.getParameter(vexel::ID::filter_cutoff.getParamID())->getValue() > 0.99f,
+                    "flushPendingMidiUpdates must sync CC update to APVTS parameter");
+
+        // Akai MPK Mini Mk3 Relative (2's Complement): CC 70-73 -> Macros 1-4, CC 74-77 -> Cutoff/Res/PosA/PosB
+        processor->loadMidiMapProfile(vexel::MidiMapProfile::MpkMiniMk3Relative, true);
+        processor->loadPresetByIndex(0); // filter_cutoff = 3500 Hz (mid-range)
+        float baseCutoffNorm = apvts.getParameter(vexel::ID::filter_cutoff.getParamID())->getValue();
+        m.clear();
+        // Send 3 CW ticks (+1 each) and 1 CCW tick (127 = -1) in the same block -> net +2 steps
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 74, 1), 0);
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 74, 1), 16);
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 74, 1), 32);
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 74, 127), 48);
+        size_t relAllocs = 0;
+        {
+            ScopedAudioAllocCheck allocCheck;
+            processor->processBlock(buf, m);
+            relAllocs = allocCheck.count();
+        }
+        TEST_ASSERT(relAllocs == 0, "Relative 2's complement MIDI CC allocated on audio thread");
+        processor->flushPendingMidiUpdates();
+        float afterRelNorm = apvts.getParameter(vexel::ID::filter_cutoff.getParamID())->getValue();
+        float expectedRelNorm = std::clamp(baseCutoffNorm + 2.0f * vexel::kDefaultRelativeSensitivity, 0.0f, 1.0f);
+        TEST_ASSERT(std::abs(afterRelNorm - expectedRelNorm) < 0.01f,
+                    "Relative 2's complement encoder did not step smoothly without parameter jump");
+
+        // Relative Offset Binary mode (64 = 0, 67 = +3, 63 = -1 -> net +2)
+        processor->setMidiCCBinding(70, 0, vexel::ID::macro1.getParamID(), vexel::MidiCCMode::RelativeOffsetBinary,
+                                    vexel::kDefaultRelativeSensitivity, false);
+        if (auto* p = apvts.getParameter(vexel::ID::macro1.getParamID())) p->setValueNotifyingHost(0.50f);
+        m.clear();
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 70, 67), 0);
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 70, 63), 16);
+        processor->processBlock(buf, m);
+        processor->flushPendingMidiUpdates();
+        float afterBin = apvts.getParameter(vexel::ID::macro1.getParamID())->getValue();
+        TEST_ASSERT(std::abs(afterBin - (0.50f + 2.0f * vexel::kDefaultRelativeSensitivity)) < 0.01f,
+                    "Relative Offset Binary encoder mismatch");
+
+        // Akai MPK Mini Mk3 Program 1 (CC 1-8): CC 1 drives Macro 1 cleanly
+        processor->loadMidiMapProfile(vexel::MidiMapProfile::MpkMiniMk3Prog1CC1To8, true);
+        if (auto* p = apvts.getParameter(vexel::ID::macro1.getParamID())) p->setValueNotifyingHost(0.0f);
+        m.clear();
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 1, 127), 0);
+        processor->processBlock(buf, m);
+        processor->flushPendingMidiUpdates();
+        TEST_ASSERT(apvts.getParameter(vexel::ID::macro1.getParamID())->getValue() > 0.99f,
+                    "MPK Mini Mk3 Prog 1 CC 1 must drive Macro 1");
+
+        // Save/Load .vexelmidimap round-trip + persistence across restart
+        juce::File customMapFile = testSandbox.getChildFile("studio_mpk.vexelmidimap");
+        processor->loadMidiMapProfile(vexel::MidiMapProfile::MpkMiniMk3Relative, true);
+        TEST_ASSERT(processor->saveMidiMapToFile(customMapFile), "Failed to save .vexelmidimap");
+        TEST_ASSERT(customMapFile.existsAsFile(), ".vexelmidimap file missing");
+
+        processor->clearAllMidiCCBindings(false);
+        TEST_ASSERT(processor->getMidiCCBindings().empty(), "clearAllMidiCCBindings failed");
+        TEST_ASSERT(processor->loadMidiMapFromFile(customMapFile, true), "Failed to load .vexelmidimap");
+        TEST_ASSERT(processor->getMidiCCBindings().size() == 8, "Expected 8 MPK Mini Mk3 bindings after reload");
+
+        auto restartedProc = std::make_unique<vexel::VexelAudioProcessor>();
+        restartedProc->setUserPresetsDirectoryOverride(tempPresetsDir);
+        restartedProc->setSettingsFileOverride(tempSettingsFile);
+        restartedProc->setMidiMapFileOverride(tempMidiMapFile);
+        TEST_ASSERT(restartedProc->getActiveMidiMapProfile() == vexel::MidiMapProfile::MpkMiniMk3Relative,
+                    "Default MIDI map profile failed to persist across processor restart");
+    }
+    std::cout << "  -> PASS: MIDI CC Absolute/Relative modes, MPK Mini Mk3 profiles & .vexelmidimap verified." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // [15/18] Phase 1: MIDI Learn Capture & MIDI Program Change Switching
+    // -------------------------------------------------------------------------
+    std::cout << "\n[15/18] Testing MIDI Learn capture and MIDI Program Change preset switching..." << std::endl;
+    {
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer m;
+
+        processor->loadMidiMapProfile(vexel::MidiMapProfile::FactoryDefault, false);
+        processor->startMidiLearn(vexel::ID::filter_res.getParamID());
+        TEST_ASSERT(processor->isMidiLearning(vexel::ID::filter_res.getParamID()), "MIDI Learn did not arm");
+
+        m.clear();
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 42, 64), 0);
+        size_t learnAllocs = 0;
+        {
+            ScopedAudioAllocCheck allocCheck;
+            processor->processBlock(buf, m);
+            learnAllocs = allocCheck.count();
+        }
+        TEST_ASSERT(learnAllocs == 0, "MIDI Learn capture allocated on audio thread");
+        processor->flushPendingMidiUpdates();
+        TEST_ASSERT(processor->getMidiLearnParamId().isEmpty(), "MIDI Learn did not disarm after capture");
+
+        vexel::MidiCCNamedBinding learned{};
+        TEST_ASSERT(processor->findMidiCCBindingForParam(vexel::ID::filter_res.getParamID(), learned),
+                    "MIDI Learn did not create binding");
+        TEST_ASSERT(learned.ccNumber == 42, "MIDI Learn bound wrong CC number");
+
+        // Verify newly learned CC 42 drives filter_res
+        m.clear();
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 42, 127), 0);
+        processor->processBlock(buf, m);
+        processor->flushPendingMidiUpdates();
+        TEST_ASSERT(apvts.getParameter(vexel::ID::filter_res.getParamID())->getValue() > 0.98f,
+                    "Learned CC 42 did not drive filter_res");
+
+        // MIDI Program Change switching (enabled vs disabled)
+        processor->loadPresetByIndex(0);
+        processor->setProgramChangeEnabled(true, true);
+        m.clear();
+        m.addEvent(juce::MidiMessage::programChange(1, 2), 0);
+        size_t pcAllocs = 0;
+        {
+            ScopedAudioAllocCheck allocCheck;
+            processor->processBlock(buf, m);
+            pcAllocs = allocCheck.count();
+        }
+        TEST_ASSERT(pcAllocs == 0, "MIDI Program Change allocated on audio thread");
+        processor->flushPendingMidiUpdates();
+        TEST_ASSERT(processor->getActivePresetIndex() == 2, "MIDI Program Change did not switch to preset 2");
+
+        processor->setProgramChangeEnabled(false, true);
+        m.clear();
+        m.addEvent(juce::MidiMessage::programChange(1, 0), 0);
+        processor->processBlock(buf, m);
+        processor->flushPendingMidiUpdates();
+        TEST_ASSERT(processor->getActivePresetIndex() == 2, "Disabled MIDI Program Change should not switch preset");
+        processor->setProgramChangeEnabled(true, true);
+    }
+    std::cout << "  -> PASS: MIDI Learn and Program Change verified." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // [16/18] Phase 1: ~100-Step Undo / Redo (Params, ModMatrix, LFO, Presets)
+    // -------------------------------------------------------------------------
+    std::cout << "\n[16/18] Testing 100-step Undo / Redo across params, ModMatrix, and LFO splines..." << std::endl;
+    {
+        processor->loadPresetByIndex(0, false);
+        processor->resetUndoHistory();
+        TEST_ASSERT(!processor->canUndo() && !processor->canRedo(), "Fresh undo history must be empty");
+
+        // Step 1: APVTS parameter gesture
+        auto* cutoffParam = apvts.getParameter(vexel::ID::filter_cutoff.getParamID());
+        float initialCutoffNorm = cutoffParam->getValue();
+        cutoffParam->beginChangeGesture();
+        cutoffParam->setValueNotifyingHost(0.25f);
+        cutoffParam->setValueNotifyingHost(0.75f);
+        cutoffParam->endChangeGesture();
+        TEST_ASSERT(processor->getUndoDepth() == 1, "Single parameter gesture must coalesce into 1 undo step");
+
+        // Step 2: ModMatrix edit
+        processor->getSynthEngine().getModMatrix().setRoute(8, vexel::ModSource::LFO2, vexel::ModDest::OscA_Pan, 0.55f);
+        processor->commitUndoSnapshot();
+        TEST_ASSERT(processor->getUndoDepth() == 2, "ModMatrix edit must add 1 undo step");
+
+        // Step 3: LFO spline edit
+        std::vector<vexel::LFONode> customLfo = { { 0.0f, 1.0f, -0.5f }, { 0.5f, 0.2f, 0.3f }, { 1.0f, 0.8f, 0.0f } };
+        processor->getSynthEngine().getLFO(0).setNodes(customLfo);
+        processor->commitUndoSnapshot();
+        TEST_ASSERT(processor->getUndoDepth() == 3, "LFO edit must add 1 undo step");
+
+        // Undo Step 3 (LFO)
+        TEST_ASSERT(processor->undo(), "Undo LFO failed");
+        TEST_ASSERT(std::abs(processor->getSynthEngine().getLFO(0).getNodes()[0].y - 0.0f) < 0.05f,
+                    "Undo did not restore original LFO spline");
+
+        // Undo Step 2 (ModMatrix)
+        TEST_ASSERT(processor->undo(), "Undo ModMatrix failed");
+        TEST_ASSERT(!processor->getSynthEngine().getModMatrix().getRoute(8).active,
+                    "Undo did not revert ModMatrix slot 8");
+
+        // Undo Step 1 (Param)
+        TEST_ASSERT(processor->undo(), "Undo param failed");
+        TEST_ASSERT(std::abs(cutoffParam->getValue() - initialCutoffNorm) < 0.01f,
+                    "Undo did not restore original filter cutoff");
+        TEST_ASSERT(!processor->canUndo() && processor->getRedoDepth() == 3, "Expected 3 redo steps");
+
+        // Redo all 3 steps
+        TEST_ASSERT(processor->redo() && std::abs(cutoffParam->getValue() - 0.75f) < 0.01f, "Redo param failed");
+        TEST_ASSERT(processor->redo() && processor->getSynthEngine().getModMatrix().getRoute(8).active, "Redo ModMatrix failed");
+        TEST_ASSERT(processor->redo() && std::abs(processor->getSynthEngine().getLFO(0).getNodes()[0].y - 1.0f) < 0.01f,
+                    "Redo LFO failed");
+
+        // Verify 100-step capacity cap
+        processor->resetUndoHistory();
+        for (int step = 1; step <= 115; ++step) {
+            float norm = static_cast<float>(step) / 120.0f;
+            cutoffParam->beginChangeGesture();
+            cutoffParam->setValueNotifyingHost(norm);
+            cutoffParam->endChangeGesture();
+        }
+        TEST_ASSERT(processor->getUndoDepth() == vexel::PatchUndoHistory::kMaxSteps,
+                    "Undo depth must cap cleanly at 100 steps");
+        for (size_t u = 0; u < vexel::PatchUndoHistory::kMaxSteps; ++u) {
+            TEST_ASSERT(processor->undo(), "Undo failed within 100-step window");
+        }
+        TEST_ASSERT(!processor->canUndo(), "Undo should stop cleanly after 100 steps");
+    }
+    std::cout << "  -> PASS: 100-step Undo / Redo verified." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // [17/18] Phase 1: Panic Zero-Alloc Clear & Favorites Persistence
+    // -------------------------------------------------------------------------
+    std::cout << "\n[17/18] Testing Panic zero-alloc clear and Favorites persistence..." << std::endl;
+    {
+        processor->loadPresetByIndex(2); // Ethereal Pad (reverb + chorus)
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer m;
+        m.addEvent(juce::MidiMessage::noteOn(1, 60, 0.9f), 0);
+        for (int b = 0; b < 6; ++b) {
+            processor->processBlock(buf, m);
+            m.clear();
+        }
+        TEST_ASSERT(processor->getSynthEngine().getActiveVoiceCount() > 0, "Pad note must be active before Panic");
+
+        processor->triggerPanic();
+        size_t panicAllocs = 0;
+        {
+            ScopedAudioAllocCheck allocCheck;
+            processor->processBlock(buf, m);
+            panicAllocs = allocCheck.count();
+        }
+        TEST_ASSERT(panicAllocs == 0, "Panic allocated on audio thread");
+        TEST_ASSERT(processor->getSynthEngine().getActiveVoiceCount() == 0, "Panic did not kill active voices");
+        TEST_ASSERT(buf.getMagnitude(0, blockSize) < 1e-4f, "Panic did not silence FX tails");
+
+        // Favorites persistence
+        TEST_ASSERT(!processor->isPresetFavorite("Cyber Growl Bass"), "Fresh preset should not be favorite");
+        TEST_ASSERT(processor->togglePresetFavorite("Cyber Growl Bass"), "Toggle favorite should return true");
+        TEST_ASSERT(processor->isPresetFavorite("Cyber Growl Bass"), "Favorite flag not set");
+
+        auto favCheckProc = std::make_unique<vexel::VexelAudioProcessor>();
+        favCheckProc->setUserPresetsDirectoryOverride(tempPresetsDir);
+        favCheckProc->setSettingsFileOverride(tempSettingsFile);
+        favCheckProc->setMidiMapFileOverride(tempMidiMapFile);
+        TEST_ASSERT(favCheckProc->isPresetFavorite("Cyber Growl Bass"), "Favorite did not persist across restart");
+        TEST_ASSERT(!processor->togglePresetFavorite("Cyber Growl Bass"), "Second toggle should unfavorite");
+    }
+    std::cout << "  -> PASS: Panic zero-alloc clear and Favorites persistence verified." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // [18/18] Phase 1: Offline 24-Bit Stereo One-Shot WAV Render (Full Tail)
+    // -------------------------------------------------------------------------
+    std::cout << "\n[18/18] Testing offline 24-bit stereo one-shot WAV export with FX tail..." << std::endl;
+    {
+        processor->loadPresetByIndex(3); // Neon Pluck (has delay + release tail)
+        juce::File outWav = testSandbox.getChildFile("neon_pluck_C4.wav");
+        TEST_ASSERT(processor->exportOneShotToWav(outWav, 60, 0.85f, 0.4, 3.0, 44100.0),
+                    "exportOneShotToWav failed");
+        TEST_ASSERT(outWav.existsAsFile() && outWav.getSize() > 4096, "Exported WAV file missing or too small");
+
+        juce::WavAudioFormat wavFormat;
+        std::unique_ptr<juce::AudioFormatReader> reader(wavFormat.createReaderFor(outWav.createInputStream().release(), true));
+        TEST_ASSERT(reader != nullptr, "Could not open exported WAV file");
+        TEST_ASSERT(reader->numChannels == 2, "Exported WAV must be stereo (2 channels)");
+        TEST_ASSERT(reader->bitsPerSample == 24, "Exported WAV must be 24-bit");
+        TEST_ASSERT(std::abs(reader->sampleRate - 44100.0) < 1.0, "Exported WAV sample rate mismatch");
+        TEST_ASSERT(reader->lengthInSamples > static_cast<juce::int64>(44100 * 0.5),
+                    "Exported WAV must include release/FX tail beyond 0.4s hold");
+
+        juce::AudioBuffer<float> readBack(2, static_cast<int>(reader->lengthInSamples));
+        reader->read(&readBack, 0, readBack.getNumSamples(), 0, true, true);
+        float peak = readBack.getMagnitude(0, readBack.getNumSamples());
+        TEST_ASSERT(peak > 0.02f && peak <= 1.01f, "Exported WAV audio peak out of expected range");
+        for (int ch = 0; ch < 2; ++ch) {
+            const float* d = readBack.getReadPointer(ch);
+            for (int i = 0; i < readBack.getNumSamples(); ++i) {
+                TEST_ASSERT(std::isfinite(d[i]), "Exported WAV contained non-finite sample");
+            }
+        }
+        std::cout << "  -> Exported 24-bit stereo WAV: " << readBack.getNumSamples()
+                  << " samples (" << (static_cast<double>(readBack.getNumSamples()) / 44100.0)
+                  << "s), peak=" << peak << std::endl;
+    }
+    std::cout << "  -> PASS: Offline 24-bit stereo one-shot WAV export verified." << std::endl;
+
+    // -------------------------------------------------------------------------
+    // [19/19] PreSonus ATOM Upgrades: Mono/Poly Aftertouch, Macro Smoothing,
+    //         ATOM/Combo Profiles & User Presets in Host Program List
+    // -------------------------------------------------------------------------
+    std::cout << "\n[19/19] Testing Aftertouch (Poly & Channel), Macro smoothing, ATOM profiles & Host User Programs..." << std::endl;
+    {
+        juce::AudioBuffer<float> buf(2, blockSize);
+        juce::MidiBuffer m;
+
+        // 1. Polyphonic Key Pressure & Channel Pressure (zero audio-thread allocations)
+        processor->loadPresetByIndex(0);
+        processor->getSynthEngine().reset();
+        processor->getSynthEngine().getModMatrix().clearRoutes();
+        processor->getSynthEngine().getModMatrix().setRoute(0, vexel::ModSource::Aftertouch, vexel::ModDest::Filter_Cutoff, 1.0f);
+        if (auto* p = apvts.getParameter(vexel::ID::filter_cutoff.getParamID()))
+            p->setValueNotifyingHost(apvts.getParameterRange(vexel::ID::filter_cutoff.getParamID()).convertTo0to1(300.0f));
+        if (auto* p = apvts.getParameter(vexel::ID::env1_r.getParamID()))
+            p->setValueNotifyingHost(apvts.getParameterRange(vexel::ID::env1_r.getParamID()).convertTo0to1(0.01f));
+
+        m.clear();
+        m.addEvent(juce::MidiMessage::noteOn(1, 60, 0.85f), 0);
+        m.addEvent(juce::MidiMessage::noteOn(1, 64, 0.85f), 0);
+        processor->processBlock(buf, m);
+        auto snap0 = processor->getSynthEngine().getVisualSnapshot();
+        TEST_ASSERT(snap0.liveModOffsets[static_cast<size_t>(vexel::ModDest::Filter_Cutoff)] < 0.01f,
+                    "Aftertouch offset should start at 0 before pressure");
+
+        // Poly Aftertouch on note 64 only
+        m.clear();
+        m.addEvent(juce::MidiMessage::aftertouchChange(1, 64, 127), 0);
+        size_t polyAtAllocs = 0;
+        {
+            ScopedAudioAllocCheck allocCheck;
+            processor->processBlock(buf, m);
+            m.clear();
+            processor->processBlock(buf, m);
+            polyAtAllocs = allocCheck.count();
+        }
+        TEST_ASSERT(polyAtAllocs == 0, "Polyphonic aftertouch allocated on audio thread");
+        auto snapPoly = processor->getSynthEngine().getVisualSnapshot();
+        TEST_ASSERT(snapPoly.liveModOffsets[static_cast<size_t>(vexel::ModDest::Filter_Cutoff)] > 0.90f,
+                    "Polyphonic aftertouch did not modulate Filter Cutoff");
+
+        // Release note 64 -> note 60 (untouched) must remain at 0 aftertouch
+        m.clear();
+        m.addEvent(juce::MidiMessage::noteOff(1, 64, 0.0f), 0);
+        for (int b = 0; b < 6; ++b) {
+            processor->processBlock(buf, m);
+            m.clear();
+        }
+        auto snapAfterRelease64 = processor->getSynthEngine().getVisualSnapshot();
+        TEST_ASSERT(snapAfterRelease64.activeVoiceCount == 1, "Note 60 should remain active");
+        TEST_ASSERT(snapAfterRelease64.liveModOffsets[static_cast<size_t>(vexel::ModDest::Filter_Cutoff)] < 0.05f,
+                    "Poly aftertouch leaked from released note 64 onto note 60");
+
+        // Channel Pressure (mono aftertouch) updates active note 60 smoothly with 0 allocs
+        m.clear();
+        m.addEvent(juce::MidiMessage::channelPressureChange(1, 127), 0);
+        size_t cpAllocs = 0;
+        {
+            ScopedAudioAllocCheck allocCheck;
+            processor->processBlock(buf, m);
+            m.clear();
+            processor->processBlock(buf, m);
+            cpAllocs = allocCheck.count();
+        }
+        TEST_ASSERT(cpAllocs == 0, "Channel pressure allocated on audio thread");
+        auto snapCP = processor->getSynthEngine().getVisualSnapshot();
+        TEST_ASSERT(snapCP.liveModOffsets[static_cast<size_t>(vexel::ModDest::Filter_Cutoff)] > 0.90f,
+                    "Channel pressure did not modulate active voice");
+
+        // Release pressure back to 0
+        m.clear();
+        m.addEvent(juce::MidiMessage::channelPressureChange(1, 0), 0);
+        processor->processBlock(buf, m);
+        m.clear();
+        processor->processBlock(buf, m);
+        auto snapCPZero = processor->getSynthEngine().getVisualSnapshot();
+        TEST_ASSERT(snapCPZero.liveModOffsets[static_cast<size_t>(vexel::ModDest::Filter_Cutoff)] < 0.05f,
+                    "Channel pressure release did not return to 0");
+
+        // Clean up note 60
+        m.clear();
+        m.addEvent(juce::MidiMessage::noteOff(1, 60, 0.0f), 0);
+        for (int b = 0; b < 6; ++b) { processor->processBlock(buf, m); m.clear(); }
+
+        // 2. Macro 8 ms Anti-Zipper Smoothing (smMacros_[0..3])
+        processor->loadPresetByIndex(0);
+        processor->getSynthEngine().getModMatrix().clearRoutes();
+        processor->getSynthEngine().getModMatrix().setRoute(0, vexel::ModSource::Macro1, vexel::ModDest::OscA_WTPos, 1.0f);
+        if (auto* p = apvts.getParameter(vexel::ID::oscA_pos.getParamID())) p->setValueNotifyingHost(0.0f);
+        if (auto* p = apvts.getParameter(vexel::ID::macro1.getParamID()))   p->setValueNotifyingHost(0.0f);
+        processor->getSynthEngine().reset();
+
+        juce::AudioBuffer<float> shortBuf(2, 64);
+        m.clear();
+        processor->processBlock(shortBuf, m); // snap at 0.0
+        if (auto* p = apvts.getParameter(vexel::ID::macro1.getParamID()))   p->setValueNotifyingHost(1.0f);
+        processor->processBlock(shortBuf, m); // ~1.45 ms into 8 ms ramp
+        float midPos = processor->getSynthEngine().getVisualSnapshot().oscA_modPos;
+        TEST_ASSERT(midPos > 0.05f && midPos < 0.50f,
+                    "Macro smoother should ramp gradually over 8 ms instead of stepping instantly");
+        for (int b = 0; b < 12; ++b) {
+            processor->processBlock(shortBuf, m);
+        }
+        float finalPos = processor->getSynthEngine().getVisualSnapshot().oscA_modPos;
+        TEST_ASSERT(finalPos > 0.98f, "Macro smoother did not converge to target 1.0");
+
+        // 3. PreSonus ATOM & Combined MPK+ATOM Profiles
+        processor->loadMidiMapProfile(vexel::MidiMapProfile::PreSonusAtom, true);
+        TEST_ASSERT(processor->getMidiCCBindings().size() == 4, "PreSonus ATOM profile should have 4 macro bindings");
+        if (auto* p = apvts.getParameter(vexel::ID::macro1.getParamID())) p->setValueNotifyingHost(0.0f);
+        m.clear();
+        m.addEvent(juce::MidiMessage::controllerEvent(1, 14, 127), 0);
+        size_t atomAllocs = 0;
+        {
+            ScopedAudioAllocCheck allocCheck;
+            processor->processBlock(buf, m);
+            atomAllocs = allocCheck.count();
+        }
+        TEST_ASSERT(atomAllocs == 0, "ATOM CC 14 processing allocated on audio thread");
+        processor->flushPendingMidiUpdates();
+        TEST_ASSERT(apvts.getParameter(vexel::ID::macro1.getParamID())->getValue() > 0.99f,
+                    "ATOM Encoder 1 (CC 14) did not drive Macro 1");
+
+        processor->loadMidiMapProfile(vexel::MidiMapProfile::MpkMiniAndAtom, true);
+        TEST_ASSERT(processor->getMidiCCBindings().size() == 12, "MPK+ATOM combo profile should have 12 bindings");
+        auto comboRestart = std::make_unique<vexel::VexelAudioProcessor>();
+        comboRestart->setUserPresetsDirectoryOverride(tempPresetsDir);
+        comboRestart->setSettingsFileOverride(tempSettingsFile);
+        comboRestart->setMidiMapFileOverride(tempMidiMapFile);
+        TEST_ASSERT(comboRestart->getActiveMidiMapProfile() == vexel::MidiMapProfile::MpkMiniAndAtom,
+                    "MPK+ATOM profile failed to persist across restart");
+
+        // 4. User Presets Exposed in Host Program List & Program Change
+        processor->loadPresetByIndex(0);
+        if (auto* p = apvts.getParameter(vexel::ID::oscA_pos.getParamID())) p->setValueNotifyingHost(0.77f);
+        TEST_ASSERT(processor->saveUserPreset("AtomUserPatch", "Pad", "David", "ATOM test", "", "ATOM"),
+                    "Failed to save AtomUserPatch");
+        int numProgs = processor->getNumPrograms();
+        TEST_ASSERT(numProgs > processor->getFactoryPresetCount(),
+                    "getNumPrograms() must include scanned user presets");
+        int atomUserIdx = -1;
+        for (int i = 0; i < numProgs; ++i) {
+            if (processor->getProgramName(i) == "AtomUserPatch") {
+                atomUserIdx = i;
+                break;
+            }
+        }
+        TEST_ASSERT(atomUserIdx >= processor->getFactoryPresetCount(),
+                    "Saved user preset missing from host getProgramName() list");
+
+        processor->setCurrentProgram(0);
+        TEST_ASSERT(processor->getCurrentProgram() == 0, "setCurrentProgram(0) failed");
+        processor->setCurrentProgram(atomUserIdx);
+        TEST_ASSERT(processor->getCurrentProgram() == atomUserIdx, "getCurrentProgram() did not report user preset index");
+        TEST_ASSERT(std::abs(apvts.getRawParameterValue(vexel::ID::oscA_pos.getParamID())->load() - 0.77f) < 0.02f,
+                    "setCurrentProgram(userIdx) did not load user preset parameters");
+
+        // Switch to user preset via MIDI Program Change too
+        processor->setCurrentProgram(0);
+        processor->setProgramChangeEnabled(true, false);
+        m.clear();
+        m.addEvent(juce::MidiMessage::programChange(1, atomUserIdx), 0);
+        processor->processBlock(buf, m);
+        processor->flushPendingMidiUpdates();
+        TEST_ASSERT(processor->getCurrentProgram() == atomUserIdx,
+                    "MIDI Program Change did not switch to user preset");
+    }
+    std::cout << "  -> PASS: Aftertouch, Macro smoothing, ATOM profiles & Host User Programs verified." << std::endl;
+
     std::cout << "\n==========================================================" << std::endl;
-    std::cout << "     ALL VEXEL CORE TESTS PASSED (13/13) - SUCCESS        " << std::endl;
+    std::cout << "     ALL VEXEL CORE TESTS PASSED (19/19) - SUCCESS        " << std::endl;
     std::cout << "==========================================================" << std::endl;
     return 0;
 }

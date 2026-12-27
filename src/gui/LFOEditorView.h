@@ -17,6 +17,7 @@ public:
     void setAccentColour(juce::Colour c) { accentColour_ = c; repaint(); }
 
     std::function<void(const std::vector<LFONode>&)> onNodesChanged;
+    std::function<void()> onEditGestureEnded;
 
     void paint(juce::Graphics& g) override;
     void resized() override;

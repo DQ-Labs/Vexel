@@ -3,7 +3,10 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "VexelIdentity.h"
 #include "PluginParameters.h"
+#include "MidiMapping.h"
+#include "PatchUndoHistory.h"
 #include "dsp/SynthEngine.h"
+#include <set>
 
 namespace vexel {
 
@@ -172,11 +175,12 @@ public:
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 1.5; }
 
-    int getNumPrograms() override { return numFactoryPresets_; }
+    int getNumPrograms() override;
     int getCurrentProgram() override;
     void setCurrentProgram(int index) override;
     const juce::String getProgramName(int index) override;
     void changeProgramName(int, const juce::String&) override {}
+    int getFactoryPresetCount() const noexcept { return numFactoryPresets_; }
 
     void getStateInformation(juce::MemoryBlock& destData) override;
     void setStateInformation(const void* data, int sizeInBytes) override;
@@ -194,9 +198,66 @@ public:
     int getActivePresetIndex() const noexcept { return currentPresetIndex_.load(std::memory_order_acquire); }
     bool isPatchModified() const noexcept { return patchModified_.load(std::memory_order_acquire); }
     void markPatchModified() noexcept;
-    void loadPresetByIndex(int index);
+    void loadPresetByIndex(int index, bool recordUndo = true);
     void ensureUserPresetsScanned();
     juce::MidiKeyboardState& getKeyboardState() noexcept { return keyboardState_; }
+
+    // Panic (kills voices + clears FX tails safely on the audio thread)
+    void triggerPanic() noexcept;
+
+    // MIDI Learn, CC Mapping & Program Change
+    void startMidiLearn(const juce::String& paramId);
+    void cancelMidiLearn() noexcept;
+    juce::String getMidiLearnParamId() const;
+    bool isMidiLearning(const juce::String& paramId) const;
+
+    void setMidiCCBinding(int ccNumber, int channel, const juce::String& paramId,
+                          MidiCCMode mode = MidiCCMode::Absolute,
+                          float sensitivity = kDefaultRelativeSensitivity,
+                          bool persistDefault = true);
+    void clearMidiCCBindingForParam(const juce::String& paramId, bool persistDefault = true);
+    void setMidiCCModeForParam(const juce::String& paramId, MidiCCMode mode, bool persistDefault = true);
+    void clearAllMidiCCBindings(bool persistDefault = true);
+    void loadMidiMapProfile(MidiMapProfile profile, bool persistDefault = true);
+    MidiMapProfile getActiveMidiMapProfile() const;
+    juce::String getActiveMidiMapProfileName() const;
+    std::vector<MidiCCNamedBinding> getMidiCCBindings() const;
+    bool findMidiCCBindingForParam(const juce::String& paramId, MidiCCNamedBinding& outBinding) const;
+
+    bool saveMidiMapToFile(const juce::File& file) const;
+    bool loadMidiMapFromFile(const juce::File& file, bool persistAsDefault = true);
+    juce::File getDefaultMidiMapFile() const;
+
+    bool isProgramChangeEnabled() const noexcept { return programChangeEnabled_.load(std::memory_order_acquire); }
+    void setProgramChangeEnabled(bool enabled, bool persistGlobally = true);
+
+    // Must be called on the message thread (e.g. PluginEditor 60Hz timer or headless test harness)
+    void flushPendingMidiUpdates();
+
+    // Undo / Redo History (~100 steps covering params, ModMatrix, LFO splines, preset loads)
+    void commitUndoSnapshot();
+    void resetUndoHistory();
+    bool canUndo() const;
+    bool canRedo() const;
+    size_t getUndoDepth() const;
+    size_t getRedoDepth() const;
+    bool undo();
+    bool redo();
+
+    // Preset Favorites (persisted globally for both Factory and User presets)
+    bool isPresetFavorite(const juce::String& presetName) const;
+    void setPresetFavorite(const juce::String& presetName, bool isFavorite);
+    bool togglePresetFavorite(const juce::String& presetName);
+
+    // Offline 24-bit Stereo One-Shot WAV Render (with full release/FX tail)
+    bool renderOneShotToBuffer(juce::AudioBuffer<float>& outBuffer,
+                               int midiNote = 60, float velocity = 0.85f,
+                               double holdSeconds = 1.0, double maxTailSeconds = 6.0,
+                               double sampleRateOverride = 0.0) const;
+    bool exportOneShotToWav(const juce::File& targetFile,
+                            int midiNote = 60, float velocity = 0.85f,
+                            double holdSeconds = 1.0, double maxTailSeconds = 6.0,
+                            double sampleRateOverride = 0.0) const;
 
     // User Preset & Custom Wavetable Management
     bool importWavetableForOsc(int oscIndex, const juce::File& wavFile);
@@ -219,6 +280,7 @@ public:
     // Test path overrides so automated tests never touch real user documents/settings
     void setUserPresetsDirectoryOverride(const juce::File& dir);
     void setSettingsFileOverride(const juce::File& file);
+    void setMidiMapFileOverride(const juce::File& file);
 
     // Lock-free version counter polled by the GUI on the message thread (eliminates dangling callbacks)
     uint64_t getNonParamStateVersion() const noexcept {
@@ -232,11 +294,29 @@ private:
     void parameterValueChanged(int parameterIndex, float newValue) override;
     void parameterGestureChanged(int parameterIndex, bool gestureIsStarting) override;
 
+    struct MappedParamEntry {
+        juce::RangedAudioParameter* param = nullptr;
+        std::atomic<float>* rawValue = nullptr;
+        juce::String paramId;
+    };
+
     void initPresets();
     void syncParametersToEngine();
+    void syncParametersToTargetEngine(SynthEngine& target) const;
     void cacheParameterPointers();
+    void buildMappedParamTable();
+    int findMappedParamIndex(const juce::String& paramId) const;
+    void publishMidiMapToAudioThread();
+    void loadDefaultMidiMap();
+    void saveDefaultMidiMap() const;
     void loadGlobalScaleSetting();
     void saveGlobalScaleSetting(float scale);
+    void loadGlobalMidiSettings();
+    void saveGlobalMidiSettings();
+    void loadFavoritePresets();
+    void saveFavoritePresets() const;
+    PatchSnapshot capturePatchSnapshot() const;
+    void applyPatchSnapshot(const PatchSnapshot& snap);
     std::unique_ptr<juce::PropertiesFile> createSettingsFile() const;
     void writeNonParamStateToTree(juce::ValueTree& targetState) const;
     void applyNonParamStateFromTree(const juce::ValueTree& sourceState);
@@ -246,6 +326,43 @@ private:
     SynthEngine synthEngine_;
     juce::MidiKeyboardState keyboardState_;
     juce::MidiBuffer chunkMidiBuffer_;
+
+    // Flat pre-built parameter lookup table (populated once in ctor; read-only on audio thread)
+    std::vector<MappedParamEntry> paramTable_;
+    int mappedParamCount_ = 0;
+
+    // Wait-free MIDI CC mapping & Learn state (zero audio-thread allocations)
+    mutable juce::CriticalSection midiMapLock_;
+    std::vector<MidiCCNamedBinding> midiCCBindings_;
+    MidiMapProfile activeMidiProfile_ = MidiMapProfile::FactoryDefault;
+    juce::String activeMidiProfileName_{ midiMapProfileName(MidiMapProfile::FactoryDefault) };
+    TripleBuffer<MidiCCMapTable> midiMapTripleBuffer_;
+    MidiCCMapTable midiMapAudioLocal_{};
+    juce::File midiMapFileOverride_;
+
+    std::array<std::atomic<float>, kMaxMappedParams> pendingMidiParamNorm_{};
+    std::array<std::atomic<uint8_t>, kMaxMappedParams> pendingMidiParamDirty_{};
+    std::atomic<bool> hasPendingMidiParams_{ false };
+
+    std::atomic<int> midiLearnParamIndex_{ -1 };
+    std::atomic<int> midiLearnCapturedParam_{ -1 };
+    std::atomic<int> midiLearnCapturedCC_{ -1 };
+    std::atomic<int> midiLearnCapturedCh_{ 0 };
+    std::atomic<bool> midiLearnCompleted_{ false };
+
+    std::atomic<bool> programChangeEnabled_{ true };
+    std::atomic<int> pendingProgramChange_{ -1 };
+    std::atomic<bool> panicRequested_{ false };
+
+    // Undo / Redo History
+    mutable juce::CriticalSection undoLock_;
+    PatchUndoHistory undoHistory_;
+    std::atomic<int> suppressUndoDepth_{ 0 };
+    std::atomic<int> activeGestureCount_{ 0 };
+
+    // Favorites
+    mutable juce::CriticalSection favoritesLock_;
+    std::set<juce::String> favoritePresets_;
 
     mutable juce::CriticalSection presetsLock_;
     std::vector<Preset> presets_;

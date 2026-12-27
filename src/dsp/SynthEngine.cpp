@@ -33,6 +33,9 @@ void SynthEngine::prepare(double sampleRate, int maxBlockSize) {
     fxChain_.prepare(sampleRate_, maxBlockSize);
 
     constexpr double kSmoothSec = 0.008;
+    for (auto& v : voices_) {
+        v.smAftertouch.reset(sampleRate_, kSmoothSec);
+    }
     smOscAPos_.reset(sampleRate_, kSmoothSec);
     smOscAWarp_.reset(sampleRate_, kSmoothSec);
     smOscALevel_.reset(sampleRate_, kSmoothSec);
@@ -46,6 +49,9 @@ void SynthEngine::prepare(double sampleRate, int maxBlockSize) {
     smFilterCutoff_.reset(sampleRate_, kSmoothSec);
     smFilterRes_.reset(sampleRate_, kSmoothSec);
     smFilterDrive_.reset(sampleRate_, kSmoothSec);
+    for (auto& sm : smMacros_) {
+        sm.reset(sampleRate_, kSmoothSec);
+    }
     smoothersInitialized_ = true;
 
     reset();
@@ -65,6 +71,9 @@ void SynthEngine::snapSmoothersToParams() noexcept {
     smFilterCutoff_.setCurrentAndTargetValue(std::clamp(params_.filter_cutoff, 20.0f, 20000.0f));
     smFilterRes_.setCurrentAndTargetValue(params_.filter_res);
     smFilterDrive_.setCurrentAndTargetValue(params_.filter_drive);
+    for (int i = 0; i < kNumMacros; ++i) {
+        smMacros_[static_cast<size_t>(i)].setCurrentAndTargetValue(params_.macros[i]);
+    }
 }
 
 void SynthEngine::reset() {
@@ -84,11 +93,14 @@ void SynthEngine::reset() {
         v.env3.reset();
         v.lfoPhase_.fill(0.0f);
         v.lfoStopped_.fill(false);
+        v.smAftertouch.setCurrentAndTargetValue(0.0f);
+        v.aftertouchVal = 0.0f;
     }
     lfo1_.reset();
     lfo2_.reset();
     lfo3_.reset();
     fxChain_.reset();
+    channelPressure_ = 0.0f;
     hasLastNote_ = false;
     sustainedNotes_.fill(false);
     heldNoteCount_ = 0;
@@ -101,6 +113,24 @@ void SynthEngine::setPitchBend(float bendFactor) {
 
 void SynthEngine::setModWheel(float wheel01) {
     modWheel_.store(std::clamp(wheel01, 0.0f, 1.0f), std::memory_order_relaxed);
+}
+
+void SynthEngine::setChannelPressure(float pressure01) noexcept {
+    channelPressure_ = std::clamp(pressure01, 0.0f, 1.0f);
+    for (auto& v : voices_) {
+        if (v.active) {
+            v.smAftertouch.setTargetValue(channelPressure_);
+        }
+    }
+}
+
+void SynthEngine::setPolyAftertouch(int midiNote, float pressure01) noexcept {
+    const float clamped = std::clamp(pressure01, 0.0f, 1.0f);
+    for (auto& v : voices_) {
+        if (v.active && v.midiNote == midiNote) {
+            v.smAftertouch.setTargetValue(clamped);
+        }
+    }
 }
 
 void SynthEngine::setGlideTime(float glideSec) {
@@ -240,6 +270,8 @@ void SynthEngine::noteOn(int midiNote, float velocity) {
     v.velocity = velocity;
     v.noteOnTimestamp = ++voiceTimestampCounter_;
     v.targetPitchHz = targetFreq;
+    v.smAftertouch.setCurrentAndTargetValue(0.0f);
+    v.aftertouchVal = 0.0f;
 
     if (glideTimeSec_ > 0.001f && hasLastNote_) {
         v.currentPitchHz = lastNotePitchHz_;
@@ -359,7 +391,10 @@ void SynthEngine::allSoundOff() {
         v.env1.reset();
         v.env2.reset();
         v.env3.reset();
+        v.smAftertouch.setCurrentAndTargetValue(0.0f);
+        v.aftertouchVal = 0.0f;
     }
+    channelPressure_ = 0.0f;
     sustainedNotes_.fill(false);
     heldNoteCount_ = 0;
     hasLastNote_ = false;
@@ -375,7 +410,11 @@ void SynthEngine::handleMidiMessage(const juce::MidiMessage& msg, float& curPitc
         setPitchBend(pb);
         curPitchBend = pb * static_cast<float>(std::clamp(params_.voicing_pb_range, 1, 24));
         modValues.pitchBend = pb;
-    } else if (msg.isController() && msg.getControllerNumber() == 1) { // Mod Wheel
+    } else if (msg.isChannelPressure()) {
+        setChannelPressure(msg.getChannelPressureValue() / 127.0f);
+    } else if (msg.isAftertouch()) {
+        setPolyAftertouch(msg.getNoteNumber(), msg.getAfterTouchValue() / 127.0f);
+    } else if (msg.isController() && msg.getControllerNumber() == 1 && !ignoreCC1ModWheel_.load(std::memory_order_relaxed)) { // Mod Wheel
         float mw = msg.getControllerValue() / 127.0f;
         setModWheel(mw);
         curModWheel = mw;
@@ -422,6 +461,9 @@ void SynthEngine::renderBlock(juce::AudioBuffer<float>& outputBuffer, juce::Midi
     smFilterCutoff_.setTargetValue(std::clamp(params_.filter_cutoff, 20.0f, 20000.0f));
     smFilterRes_.setTargetValue(params_.filter_res);
     smFilterDrive_.setTargetValue(params_.filter_drive);
+    for (int i = 0; i < kNumMacros; ++i) {
+        smMacros_[static_cast<size_t>(i)].setTargetValue(params_.macros[i]);
+    }
 
     // Update tempo-synced LFO rates from host BPM (fixes P1-1)
     lfo1_.updateTempo(bpm);
@@ -444,9 +486,10 @@ void SynthEngine::renderBlock(juce::AudioBuffer<float>& outputBuffer, juce::Midi
     float curModWheel = modWheel_.load(std::memory_order_relaxed);
 
     ModSourceValues modValues;
-    for (int i = 0; i < 4; ++i) modValues.macros[i] = params_.macros[i];
+    for (int i = 0; i < kNumMacros; ++i) modValues.macros[i] = smMacros_[static_cast<size_t>(i)].getCurrentValue();
     modValues.modWheel = curModWheel;
     modValues.pitchBend = curPitchBendNorm;
+    modValues.aftertouch = 0.0f;
 
     const bool isStereo = (outputBuffer.getNumChannels() > 1);
     float* outL = outputBuffer.getWritePointer(0);
@@ -495,6 +538,9 @@ void SynthEngine::renderBlock(juce::AudioBuffer<float>& outputBuffer, juce::Midi
         float baseCutoff    = advanceSmooth(smFilterCutoff_);
         float baseRes       = advanceSmooth(smFilterRes_);
         float baseDrive     = advanceSmooth(smFilterDrive_);
+        for (int i = 0; i < kNumMacros; ++i) {
+            modValues.macros[i] = advanceSmooth(smMacros_[static_cast<size_t>(i)]);
+        }
 
         // Advance global LFOs sample-accurately across this sub-block
         for (int i = 0; i < subLen; ++i) {
@@ -521,11 +567,13 @@ void SynthEngine::renderBlock(juce::AudioBuffer<float>& outputBuffer, juce::Midi
                 v.currentPitchHz = v.targetPitchHz;
             }
 
-            // Control-rate modulation snapshot for this voice (per-voice LFO phase in Trigger/Envelope modes)
+            // Control-rate modulation snapshot for this voice (per-voice LFO phase & smoothed aftertouch)
             modValues.env[0] = v.env1.getCurrentValue();
             modValues.env[1] = v.env2.getCurrentValue();
             modValues.env[2] = v.env3.getCurrentValue();
             modValues.velocity = v.velocity;
+            v.aftertouchVal = advanceSmooth(v.smAftertouch);
+            modValues.aftertouch = v.aftertouchVal;
             modValues.lfo[0] = (lfo1_.getMode() == LFOMode::Free)
                 ? lastLfo1Val
                 : lfo1_.advanceExternalPhase(v.lfoPhase_[0], v.lfoStopped_[0], subLen);
@@ -674,9 +722,11 @@ void SynthEngine::renderBlock(juce::AudioBuffer<float>& outputBuffer, juce::Midi
     int activeCount = 0;
     int newestVoiceIdx = -1;
     uint32_t newestTimestamp = 0;
+    float maxActiveAftertouch = 0.0f;
     for (size_t vi = 0; vi < voices_.size(); ++vi) {
         if (voices_[vi].active) {
             ++activeCount;
+            maxActiveAftertouch = std::max(maxActiveAftertouch, voices_[vi].aftertouchVal);
             if (newestVoiceIdx < 0 || voices_[vi].noteOnTimestamp >= newestTimestamp) {
                 newestTimestamp = voices_[vi].noteOnTimestamp;
                 newestVoiceIdx = static_cast<int>(vi);
@@ -684,6 +734,10 @@ void SynthEngine::renderBlock(juce::AudioBuffer<float>& outputBuffer, juce::Midi
         }
     }
 
+    for (int i = 0; i < kNumMacros; ++i) {
+        modValues.macros[i] = smMacros_[static_cast<size_t>(i)].getCurrentValue();
+    }
+    modValues.aftertouch = maxActiveAftertouch;
     modValues.lfo[0] = lastLfo1Val;
     modValues.lfo[1] = lastLfo2Val;
     modValues.lfo[2] = lastLfo3Val;
